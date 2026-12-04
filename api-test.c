@@ -3144,6 +3144,47 @@ static void out_of_memory_exception_runs_no_gc(void)
     JS_FreeRuntime(rt);
 }
 
+// the GC must not find a shape unlinked when growing it fails
+static void shape_resize_oom(void)
+{
+    static const char setup_code[] =
+        "globalThis.f = function(o) {\n"
+        "    for (var i = 0; i < 3000; i++) o['k' + i] = i;\n"
+        "};\n";
+    JSValue global_object, func, obj, ret;
+    JSMemoryUsage stats;
+    size_t headroom;
+    JSRuntime *rt;
+    JSContext *ctx;
+
+    rt = new_runtime();
+    ctx = JS_NewContext(rt);
+    global_object = JS_GetGlobalObject(ctx);
+    ret = eval(ctx, setup_code);
+    assert(!JS_IsException(ret));
+    JS_FreeValue(ctx, ret);
+    func = JS_GetPropertyStr(ctx, global_object, "f");
+    assert(JS_IsFunction(ctx, func));
+
+    for (headroom = 0; headroom < 128 * 1024; headroom += 64) {
+        obj = JS_NewObject(ctx);
+        // keep the heap over the GC threshold, so creating the error collects
+        JS_SetGCThreshold(rt, 0);
+        JS_ComputeMemoryUsage(rt, &stats);
+        JS_SetMemoryLimit(rt, (size_t)stats.malloc_size + headroom);
+        ret = JS_Call(ctx, func, JS_UNDEFINED, 1, (JSValueConst *)&obj);
+        JS_SetMemoryLimit(rt, 0);
+        JS_FreeValue(ctx, ret);
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, obj);
+    }
+
+    JS_FreeValue(ctx, func);
+    JS_FreeValue(ctx, global_object);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 int main(void)
 {
     cfunctions();
@@ -3204,5 +3245,6 @@ int main(void)
     random_bytes();
     regexp_class_strings_bytecode();
     out_of_memory_exception_runs_no_gc();
+    shape_resize_oom();
     return 0;
 }
