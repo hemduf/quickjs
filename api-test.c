@@ -3671,6 +3671,60 @@ static void parser_allocation_failure(void)
         compile_with_alloc_failure(module, JS_EVAL_TYPE_MODULE, n);
 }
 
+// a lazily loaded builtin that fails to load must throw a real error and leak nothing
+static void lazy_builtin_oom(void)
+{
+    static const char setup_code[] =
+        "globalThis.f = function() {\n"
+        "    var o = {}, r = 'loaded';\n"
+        "    try {\n"
+        "        for (var i = 0; i < 20000; i++) o['k' + i] = i;\n"
+        "    } catch (e) {}\n"
+        "    try {\n"
+        "        Iterator.zip; Iterator.zipKeyed; Array.fromAsync;\n"
+        "    } catch (e) {\n"
+        "        r = typeof e;\n"
+        "    }\n"
+        "    return r;\n"
+        "};\n";
+    JSValue global_object, func, ret;
+    JSMemoryUsage stats;
+    const char *str;
+    size_t headroom;
+    JSRuntime *rt;
+    JSContext *ctx;
+
+    for (headroom = 0; headroom < 32 * 1024; headroom += 256) {
+        rt = new_runtime();
+        ctx = JS_NewContext(rt);
+        ret = eval(ctx, setup_code);
+        assert(!JS_IsException(ret));
+        JS_FreeValue(ctx, ret);
+        global_object = JS_GetGlobalObject(ctx);
+        func = JS_GetPropertyStr(ctx, global_object, "f");
+        assert(JS_IsFunction(ctx, func));
+        JS_RunGC(rt);
+        JS_ComputeMemoryUsage(rt, &stats);
+        JS_SetMemoryLimit(rt, (size_t)stats.malloc_size + headroom);
+        ret = JS_Call(ctx, func, JS_UNDEFINED, 0, NULL);
+        JS_SetMemoryLimit(rt, 0);
+        if (JS_IsException(ret)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        } else {
+            str = JS_ToCString(ctx, ret);
+            assert(str);
+            // "unknown" is the type of the internal "no exception" marker
+            assert(strcmp(str, "unknown"));
+            JS_FreeCString(ctx, str);
+        }
+        JS_FreeValue(ctx, ret);
+        JS_FreeValue(ctx, func);
+        JS_FreeValue(ctx, global_object);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+}
+
 int main(void)
 {
     cfunctions();
@@ -3739,5 +3793,6 @@ int main(void)
     exception_value_not_stored();
     exception_without_value();
     parser_allocation_failure();
+    lazy_builtin_oom();
     return 0;
 }
