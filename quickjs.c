@@ -31803,8 +31803,7 @@ static int js_create_module_bytecode_function(JSContext *ctx, JSModuleDef *m)
     return -1;
 }
 
-/* must be done before js_link_module() because of cyclic references */
-static int js_create_module_function(JSContext *ctx, JSModuleDef *m)
+static int js_create_module_function1(JSContext *ctx, JSModuleDef *m)
 {
     bool is_c_module;
     int i;
@@ -31812,21 +31811,28 @@ static int js_create_module_function(JSContext *ctx, JSModuleDef *m)
 
     if (m->func_created)
         return 0;
+    if (js_check_stack_overflow(ctx->rt, 0)) {
+        JS_ThrowStackOverflow(ctx);
+        return -1;
+    }
 
+    /* an earlier attempt that failed may have created the function or some
+       of the exported variables */
     is_c_module = (m->init_func != NULL);
 
     if (is_c_module) {
         /* initialize the exported variables */
         for(i = 0; i < m->export_entries_count; i++) {
             JSExportEntry *me = &m->export_entries[i];
-            if (me->export_type == JS_EXPORT_TYPE_LOCAL) {
+            if (me->export_type == JS_EXPORT_TYPE_LOCAL &&
+                !me->u.local.var_ref) {
                 var_ref = js_create_module_var(ctx, false);
                 if (!var_ref)
                     return -1;
                 me->u.local.var_ref = var_ref;
             }
         }
-    } else {
+    } else if (!JS_IsObject(m->func_obj)) {
         if (js_create_module_bytecode_function(ctx, m))
             return -1;
     }
@@ -31836,11 +31842,29 @@ static int js_create_module_function(JSContext *ctx, JSModuleDef *m)
 
     for(i = 0; i < m->req_module_entries_count; i++) {
         JSReqModuleEntry *rme = &m->req_module_entries[i];
-        if (js_create_module_function(ctx, rme->module) < 0)
+        if (js_create_module_function1(ctx, rme->module) < 0)
             return -1;
     }
 
     return 0;
+}
+
+/* must be done before js_link_module() because of cyclic references */
+static int js_create_module_function(JSContext *ctx, JSModuleDef *m)
+{
+    struct list_head *el;
+
+    if (js_create_module_function1(ctx, m) == 0)
+        return 0;
+    /* func_created also says that the dependencies are done, which is not
+       true of the modules above the one that failed, nor of those that
+       import them. A linked module has all its dependencies. */
+    list_for_each(el, &ctx->loaded_modules) {
+        JSModuleDef *m1 = list_entry(el, JSModuleDef, link);
+        if (m1->status <= JS_MODULE_STATUS_UNLINKED)
+            m1->func_created = false;
+    }
+    return -1;
 }
 
 
@@ -32828,8 +32852,10 @@ static JSValue js_evaluate_module(JSContext *ctx, JSModuleDef *m)
     if (!JS_IsUndefined(m->promise))
         return js_dup(m->promise);
     m->promise = JS_NewPromiseCapability(ctx, m->resolving_funcs);
-    if (JS_IsException(m->promise))
+    if (JS_IsException(m->promise)) {
+        m->promise = JS_UNDEFINED; /* for the next attempt */
         return JS_EXCEPTION;
+    }
 
     stack_top = NULL;
     if (js_inner_module_evaluation(ctx, m, 0, &stack_top, &result) < 0) {

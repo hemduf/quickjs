@@ -498,6 +498,79 @@ static void module_link_interrupted(void)
     assert(interrupted > 0);
 }
 
+static JSModuleDef *link_full_heap_loader(JSContext *ctx, const char *name,
+                                          void *opaque)
+{
+    // a and b import each other; the variables of c take the most memory
+    static const char a[] = "import {b} from 'b'; export let a = 1;"
+                            "export function sum() { return a + b() }";
+    static const char b[] = "import {a} from 'a'; import {c, last} from 'c';"
+                            "export function b() { return a + c + last }";
+    const char *code = !strcmp(name, "a") ? a : b;
+    char buf[8192], *p = buf;
+    if (!strcmp(name, "c")) {
+        p += sprintf(p, "export let c = 20, last = 20;");
+        for (int i = 0; i < 200; i++)
+            p += sprintf(p, "export let v%d = %d;", i, i);
+        code = buf;
+    }
+    JSValue ret = JS_Eval(ctx, code, strlen(code), name,
+                          JS_EVAL_TYPE_MODULE|JS_EVAL_FLAG_COMPILE_ONLY);
+    if (JS_IsException(ret))
+        return NULL;
+    JSModuleDef *m = JS_VALUE_GET_PTR(ret);
+    JS_FreeValue(ctx, ret);
+    return m;
+}
+
+static bool link_full_heap_run(JSContext *ctx, JSValue mod)
+{
+    JSValue ret = JS_EvalFunction(ctx, mod);
+    bool ok = !JS_IsException(ret);
+    if (!ok)
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_FreeValue(ctx, ret);
+    return ok;
+}
+
+// The heap can be full when the functions of a module graph are created. The
+// next attempt must create the ones that are missing: it used to take the
+// bytecode of a module for its function object.
+static void module_link_full_heap(void)
+{
+    static const char user[] = "import {b} from 'b'; globalThis.r = b()";
+    static const char main[] = "import {sum} from 'a'; globalThis.r = sum()";
+    int failed = 0, linked = 0;
+
+    for (size_t room = 0; room < 40000; room += 40) {
+        JSRuntime *rt = new_runtime();
+        JS_SetModuleLoaderFunc(rt, NULL, link_full_heap_loader, NULL);
+        JSContext *ctx = JS_NewContext(rt);
+        JSValue mod = JS_Eval(ctx, main, strlen(main), "main",
+                              JS_EVAL_TYPE_MODULE|JS_EVAL_FLAG_COMPILE_ONLY);
+        assert(JS_IsModule(mod));
+        JSMemoryUsage usage;
+        JS_ComputeMemoryUsage(rt, &usage);
+        JS_SetMemoryLimit(rt, usage.malloc_size + room);
+        bool ok = link_full_heap_run(ctx, JS_DupValue(ctx, mod));
+        JS_SetMemoryLimit(rt, 0);
+        if (ok)
+            linked++;
+        else
+            failed++;
+        // b was complete but for c when the attempt failed
+        JSValue ret = JS_Eval(ctx, user, strlen(user), "user",
+                              JS_EVAL_TYPE_MODULE);
+        assert(!JS_IsException(ret));
+        JS_FreeValue(ctx, ret);
+        assert(link_full_heap_run(ctx, mod));
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+    assert(failed > 0);
+    assert(linked > 0);
+}
+
 static void module_serde(void)
 {
     JSRuntime *rt = new_runtime();
@@ -2961,6 +3034,7 @@ int main(void)
     module_pending_await();
     module_value_ownership();
     module_link_interrupted();
+    module_link_full_heap();
     module_unhandled_rejection();
     dynamic_import_sync_ok();
     dynamic_import_sync_missing();
