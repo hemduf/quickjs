@@ -31861,7 +31861,7 @@ static int js_create_module_function(JSContext *ctx, JSModuleDef *m)
        import them. A linked module has all its dependencies. */
     list_for_each(el, &ctx->loaded_modules) {
         JSModuleDef *m1 = list_entry(el, JSModuleDef, link);
-        if (m1->status <= JS_MODULE_STATUS_UNLINKED)
+        if (m1->status == JS_MODULE_STATUS_UNLINKED)
             m1->func_created = false;
     }
     return -1;

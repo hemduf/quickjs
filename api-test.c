@@ -5,6 +5,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32) && !defined(__wasi__) && !defined(__EMSCRIPTEN__)
+#include <pthread.h>
+#define HAVE_SMALL_STACK 1
+#endif
 #include "quickjs.h"
 #include "quickjs-libc.h"
 #include "cutils.h"
@@ -498,9 +502,24 @@ static void module_link_interrupted(void)
     assert(interrupted > 0);
 }
 
+static int link_full_heap_native_init(JSContext *ctx, JSModuleDef *m)
+{
+    return JS_SetModuleExport(ctx, m, "n0", JS_NewInt32(ctx, 42));
+}
+
 static JSModuleDef *link_full_heap_loader(JSContext *ctx, const char *name,
                                           void *opaque)
 {
+    if (!strcmp(name, "native")) {
+        JSModuleDef *n = JS_NewCModule(ctx, name, link_full_heap_native_init);
+        assert(n);
+        for (int i = 0; i < 300; i++) {
+            char export[16];
+            snprintf(export, sizeof(export), "n%d", i);
+            assert(!JS_AddModuleExport(ctx, n, export));
+        }
+        return n;
+    }
     // a and b import each other; the variables of c take the most memory
     static const char a[] = "import {b} from 'b'; export let a = 1;"
                             "export function sum() { return a + b() }";
@@ -535,11 +554,10 @@ static bool link_full_heap_run(JSContext *ctx, JSValue mod)
 
 // The heap can be full when the functions of a module graph are created. The
 // next attempt must create the ones that are missing: it used to take the
-// bytecode of a module for its function object.
-static void module_link_full_heap(void)
+// bytecode of a module for its function object, and the variables of a C
+// module for ones that exist.
+static void module_link_full_heap1(const char *main, const char *user)
 {
-    static const char user[] = "import {b} from 'b'; globalThis.r = b()";
-    static const char main[] = "import {sum} from 'a'; globalThis.r = sum()";
     int failed = 0, linked = 0;
 
     for (size_t room = 0; room < 40000; room += 40) {
@@ -558,17 +576,73 @@ static void module_link_full_heap(void)
             linked++;
         else
             failed++;
-        // b was complete but for c when the attempt failed
-        JSValue ret = JS_Eval(ctx, user, strlen(user), "user",
-                              JS_EVAL_TYPE_MODULE);
-        assert(!JS_IsException(ret));
-        JS_FreeValue(ctx, ret);
+        JSValue ret;
+        if (user) {
+            ret = JS_Eval(ctx, user, strlen(user), "user",
+                          JS_EVAL_TYPE_MODULE);
+            assert(!JS_IsException(ret));
+            JS_FreeValue(ctx, ret);
+        }
         assert(link_full_heap_run(ctx, mod));
+        // an evaluation that failed is not repeated
+        if (!ok) {
+            ret = eval(ctx, "r === 42");
+            assert(JS_VALUE_GET_BOOL(ret));
+            JS_FreeValue(ctx, ret);
+        }
         JS_FreeContext(ctx);
         JS_FreeRuntime(rt);
     }
     assert(failed > 0);
     assert(linked > 0);
+}
+
+static void module_link_full_heap(void)
+{
+    // b is complete but for c when the attempt fails
+    module_link_full_heap1("import {sum} from 'a'; globalThis.r = sum()",
+                           "import {b} from 'b'; globalThis.r = b()");
+    module_link_full_heap1("import {n0} from 'native'; globalThis.r = n0",
+                           NULL);
+}
+
+#ifdef HAVE_SMALL_STACK
+static void *module_link_deep_thread(void *opaque)
+{
+    JSRuntime *rt = new_runtime();
+    JS_SetMaxStackSize(rt, 256 * 1024);
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue mod = JS_UNDEFINED;
+    // each module imports the one before, which is loaded already
+    for (int i = 0; i < 7000; i++) {
+        char name[16], code[32];
+        snprintf(name, sizeof(name), "m%d", i);
+        snprintf(code, sizeof(code), i ? "import 'm%d'" : "0", i - 1);
+        JS_FreeValue(ctx, mod);
+        mod = JS_Eval(ctx, code, strlen(code), name,
+                      JS_EVAL_TYPE_MODULE|JS_EVAL_FLAG_COMPILE_ONLY);
+        assert(JS_IsModule(mod));
+    }
+    assert(!link_full_heap_run(ctx, JS_DupValue(ctx, mod)));
+    assert(!link_full_heap_run(ctx, mod));
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    return NULL;
+}
+#endif
+
+// A long chain of imports ends with a RangeError, not with the stack.
+static void module_link_deep(void)
+{
+#ifdef HAVE_SMALL_STACK
+    pthread_attr_t attr;
+    pthread_t thread;
+    assert(!pthread_attr_init(&attr));
+    assert(!pthread_attr_setstacksize(&attr, 512 * 1024));
+    assert(!pthread_create(&thread, &attr, module_link_deep_thread, NULL));
+    assert(!pthread_join(thread, NULL));
+    pthread_attr_destroy(&attr);
+#endif
 }
 
 static void module_serde(void)
@@ -3035,6 +3109,7 @@ int main(void)
     module_value_ownership();
     module_link_interrupted();
     module_link_full_heap();
+    module_link_deep();
     module_unhandled_rejection();
     dynamic_import_sync_ok();
     dynamic_import_sync_missing();
