@@ -15,3 +15,7 @@ async function load(name) {
 const missing = "SyntaxError: Could not find export 'missing'"
 for (let i = 0; i < 3; i++)
     assert(await load("./fixture_link_twice.js"), missing)
+
+// the child binds its exports before its parent fails
+for (let i = 0; i < 3; i++)
+    assert(await load("./fixture_link_twice_parent.js"), missing)
