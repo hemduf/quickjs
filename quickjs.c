@@ -21025,49 +21025,38 @@ static JSValue JS_CallFree(JSContext *ctx, JSValue func_obj, JSValueConst this_o
 static JSContext *JS_GetFunctionRealm(JSContext *ctx, JSValueConst func_obj)
 {
     JSObject *p;
-    JSContext *realm;
 
-    if (JS_VALUE_GET_TAG(func_obj) != JS_TAG_OBJECT)
-        return ctx;
-    p = JS_VALUE_GET_OBJ(func_obj);
-    switch(p->class_id) {
-    case JS_CLASS_C_FUNCTION:
-        realm = p->u.cfunc.realm;
-        break;
-    case JS_CLASS_BYTECODE_FUNCTION:
-    case JS_CLASS_GENERATOR_FUNCTION:
-    case JS_CLASS_ASYNC_FUNCTION:
-    case JS_CLASS_ASYNC_GENERATOR_FUNCTION:
-        {
-            JSFunctionBytecode *b;
-            b = p->u.func.function_bytecode;
-            realm = b->realm;
-        }
-        break;
-    case JS_CLASS_PROXY:
-        {
-            JSProxyData *s = p->u.opaque;
-            if (!s)
-                return ctx;
-            if (s->is_revoked) {
-                JS_ThrowTypeErrorRevokedProxy(ctx);
-                return NULL;
-            } else {
-                realm = JS_GetFunctionRealm(ctx, s->target);
+    /* a loop: bound functions and proxies form chains of any length */
+    while (JS_VALUE_GET_TAG(func_obj) == JS_TAG_OBJECT) {
+        p = JS_VALUE_GET_OBJ(func_obj);
+        switch(p->class_id) {
+        case JS_CLASS_C_FUNCTION:
+            return p->u.cfunc.realm;
+        case JS_CLASS_BYTECODE_FUNCTION:
+        case JS_CLASS_GENERATOR_FUNCTION:
+        case JS_CLASS_ASYNC_FUNCTION:
+        case JS_CLASS_ASYNC_GENERATOR_FUNCTION:
+            return p->u.func.function_bytecode->realm;
+        case JS_CLASS_PROXY:
+            {
+                JSProxyData *s = p->u.opaque;
+                if (!s)
+                    return ctx;
+                if (s->is_revoked) {
+                    JS_ThrowTypeErrorRevokedProxy(ctx);
+                    return NULL;
+                }
+                func_obj = s->target;
             }
+            break;
+        case JS_CLASS_BOUND_FUNCTION:
+            func_obj = p->u.bound_function->func_obj;
+            break;
+        default:
+            return ctx;
         }
-        break;
-    case JS_CLASS_BOUND_FUNCTION:
-        {
-            JSBoundFunction *bf = p->u.bound_function;
-            realm = JS_GetFunctionRealm(ctx, bf->func_obj);
-        }
-        break;
-    default:
-        realm = ctx;
-        break;
     }
-    return realm;
+    return ctx;
 }
 
 static JSValue js_create_from_ctor(JSContext *ctx, JSValueConst ctor,
