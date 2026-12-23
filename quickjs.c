@@ -63547,8 +63547,11 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
             s->record_count--;
             break;
         case JS_WEAK_REF_KIND_WEAK_REF:
+            /* Detach the WeakRef now: freeing the value of another record can
+               free it before the second pass reaches this one. */
             wrd = wr->u.weak_ref_data;
-            wrd->target = JS_UNDEFINED;
+            JS_SetOpaqueInternal(wrd->obj, &js_weakref_sentinel);
+            js_free_rt(rt, wrd);
             break;
         case JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_ENTRY:
             fre = wr->u.fin_rec_entry;
@@ -63580,9 +63583,6 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
             js_free_rt(rt, mr);
             break;
         case JS_WEAK_REF_KIND_WEAK_REF:
-            wrd = wr->u.weak_ref_data;
-            JS_SetOpaqueInternal(wrd->obj, &js_weakref_sentinel);
-            js_free_rt(rt, wrd);
             break;
         case JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_ENTRY: {
             fre = wr->u.fin_rec_entry;
