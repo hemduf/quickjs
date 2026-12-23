@@ -21983,13 +21983,11 @@ static bool js_async_function_resume(JSContext *ctx, JSAsyncFunctionData *s)
                            1, vc(&error));
             JS_FreeValue(ctx, error);
         resolved:
-            if (unlikely(JS_IsException(ret2))) {
-                if (JS_IsUncatchableError(ctx->rt->current_exception)) {
-                    is_success = false;
-                } else {
-                    abort(); /* BUG */
-                }
-            }
+            /* The resolving functions only fail when they are interrupted or
+               out of memory. The exception is then null when the error object
+               cannot be allocated either. */
+            if (unlikely(JS_IsException(ret2)))
+                is_success = false;
             JS_FreeValue(ctx, ret2);
         }
         js_async_function_terminate(ctx->rt, s);
