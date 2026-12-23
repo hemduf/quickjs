@@ -31844,6 +31844,18 @@ static int js_create_module_function(JSContext *ctx, JSModuleDef *m)
 }
 
 
+/* takes ownership of var_ref; the slot already has a reference when an
+   earlier attempt to link the module failed */
+static void js_set_module_var_ref(JSContext *ctx, JSVarRef **slot,
+                                  JSVarRef *var_ref)
+{
+    JSVarRef *prev = *slot;
+
+    *slot = var_ref;
+    if (prev)
+        free_var_ref(ctx->rt, prev);
+}
+
 /* Prepare a module to be executed by resolving all the imported
    variables. */
 static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
@@ -31989,7 +32001,7 @@ static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
                         goto fail;
                     }
                     set_value(ctx, &var_ref->value, val);
-                    var_refs[mi->var_idx] = var_ref;
+                    js_set_module_var_ref(ctx, &var_refs[mi->var_idx], var_ref);
 
                     module_trace(ctx, "namespace from\n");
 
@@ -32007,7 +32019,7 @@ static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
                         goto fail;
                     }
                     JS_REF_COUNT(var_ref)++;
-                    var_refs[mi->var_idx] = var_ref;
+                    js_set_module_var_ref(ctx, &var_refs[mi->var_idx], var_ref);
 
                     module_trace(ctx, "local export (var_ref=%p)\n", (void *)var_ref);
                 }
@@ -32022,7 +32034,7 @@ static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
             if (me->export_type == JS_EXPORT_TYPE_LOCAL) {
                 var_ref = var_refs[me->u.local.var_idx];
                 JS_REF_COUNT(var_ref)++;
-                me->u.local.var_ref = var_ref;
+                js_set_module_var_ref(ctx, &me->u.local.var_ref, var_ref);
             }
         }
 

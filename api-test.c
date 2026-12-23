@@ -430,6 +430,74 @@ static void module_value_ownership(void)
     JS_FreeRuntime(rt);
 }
 
+static JSModuleDef *link_interrupted_loader(JSContext *ctx, const char *name,
+                                            void *opaque)
+{
+    static const char code[] =
+        "export let x = 40; export function f() { return x + 2 }";
+    JSValue ret = JS_Eval(ctx, code, strlen(code), name,
+                          JS_EVAL_TYPE_MODULE|JS_EVAL_FLAG_COMPILE_ONLY);
+    assert(JS_IsModule(ret));
+    JSModuleDef *m = JS_VALUE_GET_PTR(ret);
+    JS_FreeValue(ctx, ret);
+    return m;
+}
+
+static int interrupt_while_set(JSContext *ctx, void *opaque)
+{
+    return *(bool *)opaque;
+}
+
+// A module whose linking was interrupted can be linked again. The references
+// of the first attempt must be released: JS_FreeRuntime() checks that.
+static void module_link_interrupted(void)
+{
+    static const char code[] =
+        "import {x, f} from 'dep'; import * as ns from 'dep';"
+        "export {x as y}; export let z = 1;"
+        "globalThis.r = f() + ns.x - x";
+    int interrupted = 0;
+
+    // the interrupt handler is polled once in 10,000 calls or jumps
+    for (int turns = 9960; turns < 10010; turns++) {
+        bool stop = false;
+        char loop[64];
+        JSRuntime *rt = new_runtime();
+        JS_SetModuleLoaderFunc(rt, NULL, link_interrupted_loader, NULL);
+        JS_SetInterruptHandler(rt, interrupt_while_set, &stop);
+        JSContext *ctx = JS_NewContext(rt);
+        JSValue mod = JS_Eval(ctx, code, strlen(code), "main",
+                              JS_EVAL_TYPE_MODULE|JS_EVAL_FLAG_COMPILE_ONLY);
+        assert(JS_IsModule(mod));
+        snprintf(loop, sizeof(loop), "for (let i = 0; i < %d; i++);", turns);
+        JS_FreeValue(ctx, eval(ctx, loop));
+        stop = true;
+        JSValue ret = JS_EvalFunction(ctx, JS_DupValue(ctx, mod));
+        stop = false;
+        if (JS_IsException(ret)) {
+            interrupted++;
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        }
+        JS_FreeValue(ctx, ret);
+        ret = JS_EvalFunction(ctx, mod);
+        assert(!JS_IsException(ret));
+        JS_FreeValue(ctx, ret);
+        int32_t r = 0;
+        ret = eval(ctx, "r");
+        // an interrupted evaluation is not repeated
+        if (!JS_IsException(ret)) {
+            assert(!JS_ToInt32(ctx, &r, ret));
+            assert(r == 42);
+        } else {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        }
+        JS_FreeValue(ctx, ret);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+    assert(interrupted > 0);
+}
+
 static void module_serde(void)
 {
     JSRuntime *rt = new_runtime();
@@ -2892,6 +2960,7 @@ int main(void)
     module_serde();
     module_pending_await();
     module_value_ownership();
+    module_link_interrupted();
     module_unhandled_rejection();
     dynamic_import_sync_ok();
     dynamic_import_sync_missing();
