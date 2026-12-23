@@ -24576,8 +24576,10 @@ static __exception int emit_push_const(JSParseState *s, JSValue val,
     }
 
     idx = cpool_add(s, js_dup(val));
-    if (idx < 0)
+    if (idx < 0) {
+        JS_FreeValue(s->ctx, val);
         return -1;
+    }
     emit_op(s, OP_push_const);
     emit_u32(s, idx);
     return 0;
