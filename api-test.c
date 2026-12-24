@@ -3869,7 +3869,8 @@ static void async_return_full_heap(void)
     static const JSMallocFunctions mf = { starve_calloc, starve_malloc, starve_free, starve_realloc, NULL };
     // The engine polls once in 10,000 jumps and calls, and a turn of the loop
     // has two jumps: the length moves the poll through the end of the function,
-    // for one of the two parities of the calls before.
+    // for one of the two parities of the calls before. starve() comes last: the
+    // engine also polls when the clock says so, and must not stop in the loop.
     static const char *const before[] = { "", "f();" };
     int stopped = 0;
     for (int length = 4900 * 2; length < 5010 * 2; length++) {
@@ -3880,8 +3881,8 @@ static void async_return_full_heap(void)
         JS_SetPropertyStr(ctx, global, "starve", JS_NewCFunction(ctx, starve, "starve", 0));
         JS_SetInterruptHandler(rt, starve_interrupt, &interrupts);
         char code[256];
-        snprintf(code, sizeof(code), "var promise = (async function() { const f = () => {}; await 0; starve(); %s"
-                 "for (let i = 0; i < %d; i++); return 1 })(); 0", before[length % 2], length / 2);
+        snprintf(code, sizeof(code), "var promise = (async function() { const f = () => {}; await 0; %s"
+                 "for (let i = 0; i < %d; i++); starve(); return 1 })(); 0", before[length % 2], length / 2);
         JSValue ret = eval(ctx, code);
         assert(!JS_IsException(ret));
         JS_FreeValue(ctx, ret);
@@ -3907,6 +3908,81 @@ static void async_return_full_heap(void)
         JS_FreeRuntime(rt);
     }
     assert(stopped);
+}
+
+static int interrupt_after_deadline(JSContext *ctx, void *opaque)
+{
+    return js__hrtime_ns() >= *(uint64_t *)opaque;
+}
+
+// A loop whose steps are long calls of the engine ends with the deadline of
+// the interrupt handler, and so does one call that would run for minutes.
+static void heavy_calls_poll_interrupts(void)
+{
+    static const char *const codes[] = {
+        // loops: each ends by itself after a few seconds
+        "for (let i = 0; i < 5000; i++) 'a'.repeat(1e6)",
+        "for (let i = 0; i < 5000; i++) s.indexOf('b')",
+        "for (let i = 0; i < 5000; i++) JSON.stringify(s)",
+        "for (let i = 0; i < 5000; i++) a.slice()",
+        "for (let i = 0; i < 5000; i++) [...a]",
+        // one call: searches that compare again and again
+        "s.indexOf(t)", "s.lastIndexOf(t)", "s.includes(t)",
+        "s.split(t)", "s.replace(t, '')", "s.replaceAll(t, '')",
+        // one call: up to 2^53 steps
+        "Array.prototype.join.call({length: 2 ** 53 - 1}, '')",
+        "Array.prototype.shift.call({length: 2 ** 53 - 1})",
+        "Array.prototype.reverse.call({length: 2 ** 53 - 1})",
+        "Array.prototype.sort.call({length: 2 ** 53 - 1})",
+        "Array.prototype.flat.call({length: 2 ** 53 - 1})",
+        "String.raw({raw: {length: 2 ** 53 - 1}})",
+        "const l = []; l.length = 2 ** 32 - 1; JSON.stringify({}, l)",
+        // one call: an array that holds itself twice, 40 times over
+        "nested.flat(Infinity)", "JSON.stringify(nested)",
+        // one call: the comparisons of a sort
+        "const x = s + 'b', y = s + 'c';"
+        "Array.from({length: 3e4}, (_, i) => i % 2 ? x : y).sort()",
+        // one call: the searches of the compilers
+        "const v = Array.from({length: 3e4}, (_, i) => 'v' + i);"
+        "eval('(function(){let ' + v + ';return ()=>[' + v + ']})')",
+        "new RegExp('[' + '\\\\p{L}'.repeat(2e5) + ']', 'u')",
+        "new RegExp('\\\\k<a>'.repeat(5e4) + '(?<a>b)')",
+    };
+    static const char setup[] =
+        "const s = 'a'.repeat(1e6), t = 'a'.repeat(5e5) + 'b';"
+        "const a = new Array(1e5).fill(1);"
+        "let nested = []; for (let i = 0; i < 40; i++) nested = [nested, nested];";
+    for (size_t i = 0; i < countof(codes); i++) {
+        uint64_t deadline;
+        char *code;
+        JSRuntime *rt = JS_NewRuntime();
+        JS_SetMemoryLimit(rt, 64 << 20);
+        JSContext *ctx = JS_NewContext(rt);
+        JSValue ret = eval(ctx, setup);
+        assert(!JS_IsException(ret));
+        JS_FreeValue(ctx, ret);
+        code = malloc(strlen(codes[i]) + 16);
+        assert(code);
+        sprintf(code, "{ %s }", codes[i]);
+        deadline = js__hrtime_ns() + 50 * 1000 * 1000;
+        JS_SetInterruptHandler(rt, interrupt_after_deadline, &deadline);
+        ret = eval(ctx, code);
+        assert(JS_IsException(ret));
+        ret = JS_GetException(ctx);
+        assert(JS_IsUncatchableError(ret));
+        const char *str = JS_ToCString(ctx, ret);
+        assert(str);
+        assert(strstr(str, "InternalError: interrupted"));
+        JS_FreeCString(ctx, str);
+        JS_FreeValue(ctx, ret);
+        // the context still works
+        JS_SetInterruptHandler(rt, NULL, NULL);
+        ret = eval(ctx, "'ab'.repeat(2).indexOf('ba') + [3, 1].sort()[0]");
+        assert(JS_VALUE_GET_INT(ret) == 2);
+        free(code);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
 }
 
 int main(void)
@@ -3980,6 +4056,7 @@ int main(void)
     lazy_builtin_oom();
     autoinit_after_failure();
     with_branch_polls_interrupts();
+    heavy_calls_poll_interrupts();
     async_return_full_heap();
     return 0;
 }

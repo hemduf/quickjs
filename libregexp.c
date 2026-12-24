@@ -1069,6 +1069,10 @@ static int get_class_atom(REParseState *s, REStringList *cr,
     uint32_t c;
     int ret;
 
+    // a property such as \p{L} takes about 15 us
+    if (lre_poll_interrupts(s->opaque, 0))
+        return re_parse_error(s, "interrupted");
+
     p = *pp;
 
     c = *p;
@@ -2116,10 +2120,14 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
                         goto parse_class_atom;
                 }
                 is_forward = false;
+                if (lre_poll_interrupts(s->opaque, s->group_names.size))
+                    return re_parse_error(s, "interrupted");
                 n = find_group_name(s, s->u.tmp_buf, false);
                 if (n == 0) {
                     /* no capture name parsed before, try to look
                        after (inefficient, but hopefully not common */
+                    if (lre_poll_interrupts(s->opaque, s->buf_end - s->buf_start))
+                        return re_parse_error(s, "interrupted");
                     n = re_parse_captures(s, &dummy_res, s->u.tmp_buf, false);
                     if (n == 0) {
                         if (s->is_unicode || re_has_named_captures(s))

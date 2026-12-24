@@ -17,6 +17,11 @@ bool lre_check_stack_overflow(void *opaque, size_t alloca_size)
     return false;
 }
 
+int lre_poll_interrupts(void *opaque, size_t steps)
+{
+    return 0;
+}
+
 int lre_check_timeout(void *opaque)
 {
     return 0;
