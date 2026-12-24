@@ -973,33 +973,54 @@ static int unicode_get_cc(uint32_t c)
     }
 }
 
-static void sort_cc(int *buf, int len)
+/* Sort each run of characters with a combining class by that class, and keep
+   the order inside a class. A run can be as long as the text, so a long one
+   is sorted by counting. Return -1 if out of memory. */
+static int sort_cc(int *buf, int len, void *opaque,
+                   DynBufReallocFunc *realloc_func)
 {
-    int i, j, k, cc, cc1, start, ch1;
+    int i, j, k, cc, cc1, start, ch1, n, sum;
+    int count[256], *tmp;
 
     for(i = 0; i < len; i++) {
         cc = unicode_get_cc(buf[i]);
-        if (cc != 0) {
-            start = i;
-            j = i + 1;
-            while (j < len) {
+        if (cc == 0)
+            continue;
+        start = i;
+        for(j = i + 1; j < len && unicode_get_cc(buf[j]) != 0; j++)
+            continue;
+        n = j - start;
+        if (n <= 32) {
+            for(j = start + 1; j < start + n; j++) {
                 ch1 = buf[j];
                 cc1 = unicode_get_cc(ch1);
-                if (cc1 == 0)
-                    break;
-                k = j - 1;
-                while (k >= start) {
+                for(k = j - 1; k >= start; k--) {
                     if (unicode_get_cc(buf[k]) <= cc1)
                         break;
                     buf[k + 1] = buf[k];
-                    k--;
                 }
                 buf[k + 1] = ch1;
-                j++;
             }
-            i = j;
+        } else {
+            tmp = realloc_func(opaque, NULL, sizeof(*tmp) * n);
+            if (!tmp)
+                return -1;
+            memcpy(tmp, buf + start, sizeof(*tmp) * n);
+            memset(count, 0, sizeof(count));
+            for(k = 0; k < n; k++)
+                count[unicode_get_cc(tmp[k])]++;
+            for(k = 0, sum = start; k < 256; k++) {
+                cc1 = count[k];
+                count[k] = sum;
+                sum += cc1;
+            }
+            for(k = 0; k < n; k++)
+                buf[count[unicode_get_cc(tmp[k])]++] = tmp[k];
+            realloc_func(opaque, tmp, 0);
         }
+        i = start + n; /* a character of class 0, or the end */
     }
+    return 0;
 }
 
 static void to_nfd_rec(DynBuf *dbuf,
@@ -1081,13 +1102,15 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
     to_nfd_rec(dbuf, (const int *)src, src_len, is_compat);
     if (dbuf_error(dbuf)) {
     fail:
+        dbuf_free(dbuf);
         *pdst = NULL;
         return -1;
     }
     buf = (int *)dbuf->buf;
     buf_len = dbuf->size / sizeof(int);
 
-    sort_cc(buf, buf_len);
+    if (sort_cc(buf, buf_len, opaque, realloc_func))
+        goto fail;
 
     if (buf_len <= 1 || (n_type & 1) != 0) {
         /* NFD / NFKD */

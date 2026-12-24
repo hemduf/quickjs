@@ -3985,6 +3985,28 @@ static void heavy_calls_poll_interrupts(void)
     }
 }
 
+// A long run of combining characters is put in order by counting.
+static void normalize_long_runs(void)
+{
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue ret = eval(ctx,
+        "const order = (n) => {"
+        "    const lo = '\\u0316\\u0317', hi = '\\u0301\\u0300';"
+        "    let mixed = '', want = 'e';"
+        "    for (let i = 0; i < n; i++) mixed += hi[i % 2] + lo[i % 2];"
+        "    for (let i = 0; i < n; i++) want += lo[i % 2];"
+        "    for (let i = 0; i < n; i++) want += hi[i % 2];"
+        "    return ('e' + mixed + 'x' + mixed + 'e').normalize('NFD') ==="
+        "           want + 'x' + want.slice(1) + 'e';"
+        "};"
+        "[0, 1, 2, 15, 16, 17, 18, 100, 2e5].every(order)");
+    assert(JS_IsBool(ret));
+    assert(JS_VALUE_GET_BOOL(ret));
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 int main(void)
 {
     cfunctions();
@@ -4057,6 +4079,7 @@ int main(void)
     autoinit_after_failure();
     with_branch_polls_interrupts();
     heavy_calls_poll_interrupts();
+    normalize_long_runs();
     async_return_full_heap();
     return 0;
 }
