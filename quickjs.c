@@ -1598,25 +1598,39 @@ static inline bool js_uncatchable_pending(JSContext *ctx)
 // JS_INTERRUPT_COUNTER_INIT calls and jumps of js_poll_interrupts().
 #define JS_CALL_STEPS 256 // a call or a jump
 #define JS_CLOCK_STEPS_MIN JS_CALL_STEPS
-#define JS_CLOCK_STEPS_MAX (64 * JS_CALL_STEPS)
+#define JS_CLOCK_STEPS_MAX (128 * JS_CALL_STEPS)
+#define JS_LARGE_ALLOC 4096 // allocations from this size on count their bytes
 
 static no_inline __exception int js_poll_clock(JSContext *ctx);
 
-// For code that cannot fail: the next js_poll_steps() calls the handler.
+// For code that cannot fail: once the steps are used up, the next
+// js_poll_clock_due() or js_poll_interrupts() reads the clock.
 static inline void js_charge(JSContext *ctx, int64_t steps)
 {
     // do not go further down: the counter must not overflow between two polls
-    if (ctx->clock_steps > 0)
+    if (ctx->clock_steps > 0) {
         ctx->clock_steps -= (int)min_int64(steps, 1 << 30);
+        if (ctx->clock_steps <= 0 && ctx->interrupt_counter > 1) {
+            // end the slice; the sum of both counters stays the same
+            ctx->interrupt_rest += ctx->interrupt_counter - 1;
+            ctx->interrupt_counter = 1;
+        }
+    }
+}
+
+// Does not write when nothing is due: a store in each call of a short
+// operation costs more than the operation.
+static inline __exception int js_poll_clock_due(JSContext *ctx)
+{
+    if (unlikely(ctx->clock_steps <= 0))
+        return js_poll_clock(ctx);
+    return 0;
 }
 
 static inline __exception int js_poll_steps(JSContext *ctx, int64_t steps)
 {
-    // js_charge() leaves at least -(1 << 30)
-    ctx->clock_steps -= (int)min_int64(steps, 1 << 30);
-    if (unlikely(ctx->clock_steps <= 0))
-        return js_poll_clock(ctx);
-    return 0;
+    js_charge(ctx, steps);
+    return js_poll_clock_due(ctx);
 }
 
 static JSValue js_new_callsite(JSContext *ctx, JSCallSiteData *csd);
@@ -2162,6 +2176,8 @@ void *js_calloc(JSContext *ctx, size_t count, size_t size)
         JS_ThrowOutOfMemory(ctx);
         return NULL;
     }
+    if (count >= JS_LARGE_ALLOC / 8)
+        js_charge(ctx, (int64_t)count * size);
     return ptr;
 }
 
@@ -2174,6 +2190,8 @@ void *js_malloc(JSContext *ctx, size_t size)
         JS_ThrowOutOfMemory(ctx);
         return NULL;
     }
+    if (size >= JS_LARGE_ALLOC)
+        js_charge(ctx, size);
     return ptr;
 }
 
@@ -2186,6 +2204,8 @@ void *js_mallocz(JSContext *ctx, size_t size)
         JS_ThrowOutOfMemory(ctx);
         return NULL;
     }
+    if (size >= JS_LARGE_ALLOC)
+        js_charge(ctx, size);
     return ptr;
 }
 
@@ -2203,6 +2223,8 @@ void *js_realloc(JSContext *ctx, void *ptr, size_t size)
         JS_ThrowOutOfMemory(ctx);
         return NULL;
     }
+    if (size >= JS_LARGE_ALLOC)
+        js_charge(ctx, size);
     return ret;
 }
 
@@ -2720,6 +2742,8 @@ static JSString *js_alloc_string(JSContext *ctx, int max_len, int is_wide_char)
         JS_ThrowOutOfMemory(ctx);
         return NULL;
     }
+    if (max_len >= JS_LARGE_ALLOC)
+        js_charge(ctx, max_len);
     return p;
 }
 
@@ -5157,6 +5181,8 @@ const char *JS_ToCStringLen2(JSContext *ctx, size_t *plen, JSValueConst val1,
         goto fail;
     str = JS_VALUE_GET_STRING(val);
     len = str->len;
+    if (len >= JS_LARGE_ALLOC)
+        js_charge(ctx, len);
     if (!str->is_wide_char) {
         const uint8_t *src = str8(str);
         int count;
@@ -8416,6 +8442,7 @@ static int find_line_num(JSContext *ctx, JSFunctionBytecode *b,
     if (!p)
         goto fail;
     p_end = p + b->pc2line_len;
+    js_charge(ctx, b->pc2line_len);
     pc = 0;
     line_num = b->line_num;
     col_num = b->col_num;
@@ -8988,7 +9015,7 @@ static void JS_ThrowInterrupted(JSContext *ctx)
 // 'a'.repeat(1e6), so the handler is also called when the last call of it is
 // JS_INTERRUPT_INTERVAL_NS ago. A reading of the clock takes as long as a short
 // call: the number of steps between two readings follows their cost, so that
-// about JS_CLOCK_INTERVAL_NS pass. It is between 1 and 64 calls or jumps.
+// about JS_CLOCK_INTERVAL_NS pass. It is between 1 and 128 calls or jumps.
 #define JS_INTERRUPT_INTERVAL_NS (1000 * 1000)
 #define JS_CLOCK_INTERVAL_NS (10 * 1000)
 
@@ -9173,7 +9200,7 @@ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
     }
     if (proto) {
         uint32_t steps = 0;
-        if (js_poll_steps(ctx, 0))
+        if (js_poll_clock_due(ctx))
             return -1;
         /* check if there is a cycle */
         p1 = proto;
@@ -10424,7 +10451,7 @@ static JSAtom JS_ValueToAtomInternal(JSContext *ctx, JSValueConst val,
         atom = JS_DupAtom(ctx, js_get_atom_index(ctx->rt, p));
     } else {
         JSValue str;
-        if (js_poll_steps(ctx, 0))
+        if (js_poll_clock_due(ctx))
             return JS_ATOM_NULL;
         str = JS_ToPropertyKeyInternal(ctx, val, flags);
         if (JS_IsException(str))
@@ -16518,7 +16545,7 @@ static no_inline int js_relational_slow(JSContext *ctx, JSValue *sp,
     int res;
     uint32_t tag1, tag2;
 
-    if (js_poll_steps(ctx, 0))
+    if (js_poll_clock_due(ctx))
         return -1;
     op1 = sp[-2];
     op2 = sp[-1];
@@ -16672,7 +16699,7 @@ static no_inline __exception int js_eq_slow(JSContext *ctx, JSValue *sp,
     int res;
     uint32_t tag1, tag2;
 
-    if (js_poll_steps(ctx, 0))
+    if (js_poll_clock_due(ctx))
         return -1;
     op1 = sp[-2];
     op2 = sp[-1];
@@ -16865,7 +16892,7 @@ static bool js_strict_eq2(JSContext *ctx, JSValueConst op1, JSValueConst op2,
                 res = false;
             } else if (tag1 == JS_TAG_STRING && tag2 == JS_TAG_STRING) {
                 JSString *p1 = JS_VALUE_GET_STRING(op1);
-                if (p1->len == JS_VALUE_GET_STRING(op2)->len)
+                if (p1->len > 64 && p1->len == JS_VALUE_GET_STRING(op2)->len)
                     js_charge(ctx, p1->len);
                 res = js_string_eq(p1, JS_VALUE_GET_STRING(op2));
             } else {
@@ -16952,6 +16979,8 @@ static bool js_strict_eq2(JSContext *ctx, JSValueConst op1, JSValueConst op2,
                 p2 = js_bigint_set_short(&buf2, op2);
             else
                 p2 = JS_VALUE_GET_PTR(op2);
+            if (p1->len > 64 && p1->len == p2->len)
+                js_charge(ctx, p1->len);
             res = (js_bigint_cmp(ctx, p1, p2) == 0);
         }
         break;
@@ -16981,7 +17010,7 @@ static no_inline int js_strict_eq_slow(JSContext *ctx, JSValue *sp,
                                        bool is_neq)
 {
     bool res;
-    if (js_poll_steps(ctx, 0))
+    if (js_poll_clock_due(ctx))
         return -1;
     res = js_strict_eq(ctx, sp[-2], sp[-1]);
     JS_FreeValue(ctx, sp[-2]);
@@ -23758,7 +23787,7 @@ static __exception int next_token(JSParseState *s)
     }
 
     // the searches of the parser charge their steps, see js_charge()
-    if (js_poll_steps(s->ctx, 0))
+    if (js_poll_clock_due(s->ctx))
         return -1;
 
     free_token(s, &s->token);
@@ -33665,6 +33694,7 @@ static int add_import(JSParseState *s, JSModuleDef *m,
         return js_parse_error(s, "invalid import binding");
 
     if (local_name != JS_ATOM_default) {
+        js_charge(ctx, s->cur_func->closure_var_count);
         for (i = 0; i < s->cur_func->closure_var_count; i++) {
             if (s->cur_func->closure_var[i].var_name == local_name)
                 return js_parse_error(s, "duplicate import binding");
@@ -36092,7 +36122,7 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
         int flags;
 
         js_charge(ctx, s->closure_var_count);
-        if (js_poll_steps(ctx, 0))
+        if (js_poll_clock_due(ctx))
             goto fail;
         /* check if global variable (XXX: simplify) */
         for(idx = 0; idx < s->closure_var_count; idx++) {
@@ -36130,7 +36160,7 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
     line_num = 0; /* avoid warning */
     col_num = 0;
     for (pos = 0; pos < bc_len; pos = pos_next) {
-        if (js_poll_steps(ctx, 0))
+        if (js_poll_clock_due(ctx))
             goto fail;
         op = bc_buf[pos];
         len = opcode_info[op].size;
@@ -38340,7 +38370,7 @@ static int js_parse_function_check_names(JSParseState *s, JSFunctionDef *fd,
             name = fd->args[idx].var_name;
             if (name != JS_ATOM_NULL) {
                 js_charge(s->ctx, (int64_t)idx + fd->var_count);
-                if (js_poll_steps(s->ctx, 0))
+                if (js_poll_clock_due(s->ctx))
                     return -1;
                 for (i = 0; i < idx; i++) {
                     if (fd->args[i].var_name == name)
@@ -45188,6 +45218,8 @@ static JSValue js_array_pop(JSContext *ctx, JSValueConst this_val,
             JSObject *p = JS_VALUE_GET_OBJ(obj);
             if (shift) {
                 res = arrp[0];
+                if (count32 > 1024)
+                    js_charge(ctx, count32);
                 memmove(arrp, arrp + 1, (count32 - 1) * sizeof(*arrp));
                 p->u.array.count--;
             } else {
@@ -45306,6 +45338,7 @@ static JSValue js_array_reverse(JSContext *ctx, JSValueConst this_val,
     if (js_get_fast_array(ctx, obj, &arrp, &count32) && count32 == len) {
         uint32_t ll, hh;
 
+        js_charge(ctx, count32);
         if (count32 > 1) {
             for (ll = 0, hh = count32 - 1; ll < hh; ll++, hh--) {
                 lval = arrp[ll];
@@ -48363,6 +48396,8 @@ static int string_indexof(JSContext *ctx, JSString *p1, JSString *p2, int from)
         if (js_bigint_meter(ctx, &pending, (int64_t)n + 1))
             return -2;
     }
+    if (len1 - from > 1024)
+        js_charge(ctx, len1 - from);
     return -1;
 }
 
@@ -48395,6 +48430,7 @@ static JSValue js_string_isWellFormed(JSContext *ctx, JSValueConst this_val,
     if (!p->is_wide_char || p->len == 0)
         goto done; // by definition well-formed
 
+    js_charge(ctx, p->len);
     for (i = 0, n = p->len; i < n; i++) {
         c = str16(p)[i];
         if (!is_surrogate(c))
@@ -49225,6 +49261,8 @@ static JSValue js_string_trim(JSContext *ctx, JSValueConst this_val,
         while (b > a && lre_is_space(string_get(p, b - 1)))
             b--;
     }
+    if (len - (b - a) > 64)
+        js_charge(ctx, len - (b - a));
     ret = js_sub_string(ctx, p, a, b);
     JS_FreeValue(ctx, str);
     return ret;
@@ -50880,7 +50918,7 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
     if (last_index > str->len) {
         rc = 2;
     } else {
-        if (js_poll_steps(ctx, 0))
+        if (js_poll_clock_due(ctx))
             goto fail;
         rc = lre_exec(capture, re_bytecode,
                       str_buf, last_index, str->len,
@@ -52338,6 +52376,7 @@ static JSValue JS_ParseJSON_internal(JSContext *ctx, const char *buf, size_t buf
     JSParseState s1, *s = &s1;
     JSValue val = JS_UNDEFINED;
 
+    js_charge(ctx, (int64_t)buf_len * 4);
     js_parse_init(ctx, s, buf, buf_len, filename, 1);
     if (json_next_token(s))
         goto fail;
@@ -53929,7 +53968,7 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
      * properties an a temporary object to use the hash) */
     for(i = 1; i < len; i++) {
         js_charge(ctx, i);
-        if (js_poll_steps(ctx, 0))
+        if (js_poll_clock_due(ctx))
             goto fail;
         if (find_prop_key(tab, i, tab[i].atom) >= 0) {
             JS_ThrowTypeError(ctx, "proxy: duplicate property");
@@ -53963,7 +54002,7 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
             if (res) {  /* safety, property should be found */
                 if (!(desc_flags & JS_PROP_CONFIGURABLE) || !is_extensible) {
                     js_charge(ctx, len);
-                    if (js_poll_steps(ctx, 0))
+                    if (js_poll_clock_due(ctx))
                         goto fail;
                     idx = find_prop_key(tab, len, tab2[i].atom);
                     if (idx < 0) {
@@ -61265,6 +61304,7 @@ static JSValue js_typed_array_set_internal(JSContext *ctx,
         /* copying between typed objects */
         if (src_p->class_id == p->class_id) {
             /* same type, use memmove */
+            js_charge(ctx, src_len);
             memmove(dest_abuf->data + dest_ta->offset + (offset << shift),
                     src_abuf->data + src_ta->offset, src_len << shift);
             goto done;
@@ -61683,6 +61723,7 @@ static JSValue js_typed_array_copyWithin(JSContext *ctx, JSValueConst this_val,
     count = min_int(final - from, len - to);
     count = min_int(count, space);
     if (count > 0) {
+        js_charge(ctx, count);
         shift = typed_array_size_log2(p->class_id);
         memmove(p->u.array.u.uint8_ptr + (to << shift),
                 p->u.array.u.uint8_ptr + (from << shift),
@@ -61706,6 +61747,8 @@ static JSValue js_typed_array_fill(JSContext *ctx, JSValueConst this_val,
     if (typed_array_is_oob(p))
         return JS_ThrowTypeErrorArrayBufferOOB(ctx);
     len = p->u.array.count;
+    if (js_poll_steps(ctx, len))
+        return JS_EXCEPTION;
 
     if (p->class_id == JS_CLASS_UINT8C_ARRAY) {
         int32_t v;
@@ -61870,6 +61913,8 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
 
     if (len == 0)
         goto done;
+    if (len > 64 && js_poll_steps(ctx, len))
+        return JS_EXCEPTION;
 
     if (special == special_lastIndexOf) {
         k = len - 1;
@@ -62246,6 +62291,7 @@ static JSValue js_typed_array_reverse(JSContext *ctx, JSValueConst this_val,
     p = JS_VALUE_GET_OBJ(this_val);
     if (typed_array_is_immutable(p))
         return JS_ThrowTypeErrorImmutableArrayBuffer(ctx);
+    js_charge(ctx, len);
     if (len > 0) {
         switch (typed_array_size_log2(p->class_id)) {
         case 0:
@@ -62641,6 +62687,8 @@ static JSValue js_typed_array_sort(JSContext *ctx, JSValueConst this_val,
         return JS_EXCEPTION;
 
     len = p->u.array.count;
+    if (js_poll_steps(ctx, (int64_t)len * 16))
+        return JS_EXCEPTION;
     if (len > 1) {
         switch (p->class_id) {
         case JS_CLASS_INT8_ARRAY:

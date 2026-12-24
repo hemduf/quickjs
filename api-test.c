@@ -3929,6 +3929,9 @@ static void heavy_calls_poll_interrupts(void)
         // one call: searches that compare again and again
         "s.indexOf(t)", "s.lastIndexOf(t)", "s.includes(t)",
         "s.split(t)", "s.replace(t, '')", "s.replaceAll(t, '')",
+        // long calls after a loop of short ones
+        "for (;;) { for (let i = 0; i < 3035; i++); u.toSorted(); u.toSorted();"
+        "    u.toSorted(); u.toSorted(); u.toSorted(); u.toSorted(); }",
         // one call: up to 2^53 steps
         "Array.prototype.join.call({length: 2 ** 53 - 1}, '')",
         "Array.prototype.shift.call({length: 2 ** 53 - 1})",
@@ -3966,6 +3969,11 @@ static void heavy_calls_poll_interrupts(void)
         "s.replace(/a(?=a{0,8000})/g, '')",
         "'a'.repeat(1e4).replaceAll(/()a/g, '$1'.repeat(1e6))",
         "/^(?=(a{50000}))(?:(?!\\1b)a){0,99999}$/iu.exec('a'.repeat(1e5))",
+        // one call: patterns with a long run of instructions and no jump
+        "new RegExp('a'.repeat(4e5) + 'b').test(s)",
+        "new RegExp('a' + '\\\\B'.repeat(4e5) + 'b').test(s)",
+        "new RegExp('(?=a)'.repeat(1e5) + 'b').test(s)",
+        "/(?=a{0,60000})b/.test(s)",
         // one call: comparisons of long strings
         "new Array(1e5).fill(s + 'b').includes(s + 'c')",
         "new Array(1e5).fill(s + 'b').indexOf(s + 'c')",
@@ -3982,6 +3990,7 @@ static void heavy_calls_poll_interrupts(void)
     static const char setup[] =
         "const s = 'a'.repeat(1e6), t = 'a'.repeat(5e5) + 'b';"
         "const a = new Array(1e5).fill(1);"
+        "const u = new Float64Array(2e5).map((_, i) => i * 7919 % 100003);"
         "let nested = []; for (let i = 0; i < 40; i++) nested = [nested, nested];"
         "const values = () => Array.prototype.values.call({length: 2 ** 53 - 1});"
         "let chain = {}; for (let i = 0; i < 3e4; i++) chain = Object.create(chain);"

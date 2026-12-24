@@ -2829,6 +2829,14 @@ static int lre_poll_timeout(REExecContext *s)
     return 0;
 }
 
+// Counts the instructions between two polls: a pattern can hold a long run of
+// them without a jump, such as 'a'.repeat(1e5). A jump forward in between
+// counts as if it was executed.
+#define COUNT_RUN()                                             \
+    do {                                                        \
+        s->interrupt_counter -= (int)((pc - run_start) >> 6);   \
+    } while (0)
+
 static no_inline int stack_realloc(REExecContext *s, size_t n)
 {
     StackElem *new_stack;
@@ -2860,6 +2868,7 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
     int cbuf_type;
     uint32_t val, c, idx;
     const uint8_t *cbuf_end;
+    const uint8_t *run_start = pc; // see COUNT_RUN()
     StackElem *sp, *bp, *stack_end;
 #ifdef DUMP_EXEC
     const uint8_t *pc_start = pc; /* TEST */
@@ -2894,24 +2903,20 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
     }
 
     /* avoid saving the previous value if already saved */
-#define SAVE_CAPTURE_CHECK(idx, value)          \
-    {                                           \
-        StackElem *sp1;                         \
-        sp1 = sp;                               \
-        for(;;) {                               \
-            if (sp1 > bp) {                             \
-                if (sp1[-2].val == idx)                 \
-                    break;                              \
-                sp1 -= 2;                               \
-            } else {                                    \
-                CHECK_STACK_SPACE(2);                   \
-                sp[0].val = idx;                        \
-                sp[1].ptr = capture[idx];               \
-                sp += 2;                                \
-                break;                                  \
-            }                                           \
+#define SAVE_CAPTURE_CHECK(idx, value)                  \
+    {                                                   \
+        StackElem *sp1;                                 \
+        sp1 = sp;                                       \
+        while (sp1 > bp && sp1[-2].val != idx)          \
+            sp1 -= 2;                                   \
+        /* before CHECK_STACK_SPACE, which moves sp */  \
+        s->interrupt_counter -= (int)((sp - sp1) >> 7); \
+        if (sp1 <= bp) {                                \
+            CHECK_STACK_SPACE(2);                       \
+            sp[0].val = idx;                            \
+            sp[1].ptr = capture[idx];                   \
+            sp += 2;                                    \
         }                                               \
-        s->interrupt_counter -= (sp - sp1) >> 7;        \
         capture[idx] = (value);                         \
     }
 
@@ -2933,6 +2938,7 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
         case REOP_match:
             return 1;
         no_match:
+            COUNT_RUN();
             for(;;) {
                 REExecStateEnum type;
                 if (bp == s->stack_buf)
@@ -2951,6 +2957,7 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
                 if (type != RE_EXEC_STATE_LOOKAHEAD)
                     break;
             }
+            run_start = pc;
             if (lre_poll_timeout(s))
                 return LRE_RET_TIMEOUT;
             break;
@@ -2975,6 +2982,7 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
                     if (type == RE_EXEC_STATE_LOOKAHEAD)
                         break;
                 }
+                s->interrupt_counter -= (int)((sp_top - sp) >> 6);
                 if (sp != s->stack_buf) {
                     /* keep the undo info if there is a saved state */
                     sp1 = sp;
@@ -3036,6 +3044,13 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
                     pc1 = pc + (int)val;
                 } else {
                     pc1 = pc;
+                    if ((int)val < 0) {
+                        // a loop
+                        COUNT_RUN();
+                        run_start = pc + (int)val;
+                        if (lre_poll_timeout(s))
+                            return LRE_RET_TIMEOUT;
+                    }
                     pc = pc + (int)val;
                 }
                 CHECK_STACK_SPACE(3);
@@ -3061,7 +3076,9 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
             break;
         case REOP_goto:
             val = get_u32(pc);
+            COUNT_RUN();
             pc += 4 + (int)val;
+            run_start = pc;
             if (lre_poll_timeout(s))
                 return LRE_RET_TIMEOUT;
             break;
@@ -3153,7 +3170,9 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
                 val2 = (uintptr_t)capture[idx] - 1;
                 SAVE_CAPTURE_CHECK(idx, (void *)(uintptr_t)val2);
                 if (val2 != 0) {
+                    COUNT_RUN();
                     pc += (int)val;
+                    run_start = pc;
                     if (lre_poll_timeout(s))
                         return LRE_RET_TIMEOUT;
                 }
@@ -3177,7 +3196,9 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
 
                 if (val2 > limit) {
                     /* normal loop if counter > limit */
+                    COUNT_RUN();
                     pc += (int)val;
+                    run_start = pc;
                     if (lre_poll_timeout(s))
                         return LRE_RET_TIMEOUT;
                 } else {
@@ -3191,6 +3212,7 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
                     
                     /* otherwise conditional split */
                     if (val2 != 0) {
+                        COUNT_RUN();
                         if (opcode == REOP_loop_split_next_first ||
                             opcode == REOP_loop_check_adv_split_next_first) {
                             pc1 = pc + (int)val;
@@ -3198,6 +3220,9 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
                             pc1 = pc;
                             pc = pc + (int)val;
                         }
+                        run_start = pc;
+                        if (lre_poll_timeout(s))
+                            return LRE_RET_TIMEOUT;
                         CHECK_STACK_SPACE(3);
                         sp[0].ptr = (uint8_t *)pc1;
                         sp[1].ptr = (uint8_t *)cptr;
