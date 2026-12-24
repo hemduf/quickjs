@@ -2936,6 +2936,7 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
 #endif        
         switch(opcode) {
         case REOP_match:
+            COUNT_RUN();
             return 1;
         no_match:
             COUNT_RUN();

@@ -9096,6 +9096,8 @@ static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
     if (ctx->interrupt_rest <= 0) {
         ctx->interrupt_rest = JS_INTERRUPT_COUNTER_INIT;
         ctx->interrupt_counter = 0;
+        // steps that are used up would keep js_charge() from ending a slice
+        ctx->clock_steps = ctx->clock_interval;
         if (rt->interrupt_handler)
             ret = js_call_interrupt_handler(ctx, js_interrupt_clock());
     } else {
@@ -44100,6 +44102,7 @@ static int JS_CopySubArray(JSContext *ctx,
                prototype chain, we can optimize only the cases where
                all the elements are present in the array. */
             l = count - i;
+            js_charge(ctx, min_int64(l, len));
             if (dir < 0) {
                 l = min_int64(l, from + 1);
                 l = min_int64(l, to + 1);
@@ -48391,8 +48394,11 @@ static int string_indexof(JSContext *ctx, JSString *p1, JSString *p2, int from)
         if (j < 0 || j + len2 > len1)
             break;
         n = string_match_len(p1, p2, j + 1, 1, len2 - 1);
-        if (n == len2 - 1)
+        if (n == len2 - 1) {
+            if (j - from + len2 > 1024)
+                js_charge(ctx, (int64_t)j - from + len2);
             return j;
+        }
         if (js_bigint_meter(ctx, &pending, (int64_t)n + 1))
             return -2;
     }
@@ -48540,6 +48546,8 @@ static JSValue js_string_indexOf(JSContext *ctx, JSValueConst this_val,
         for (i = start;; i += inc) {
             n = string_match_len(p, p1, i, 0, v_len);
             if (n == v_len) {
+                if (v_len > 1024)
+                    js_charge(ctx, v_len);
                 ret = i;
                 break;
             }
@@ -48611,6 +48619,8 @@ static JSValue js_string_includes(JSContext *ctx, JSValueConst this_val,
         for (i = start;; i++) {
             n = string_match_len(p, p1, i, 0, v_len);
             if (n == v_len) {
+                if (v_len > 1024)
+                    js_charge(ctx, v_len);
                 ret = 1;
                 break;
             }
@@ -61326,6 +61336,8 @@ static JSValue js_typed_array_set_internal(JSContext *ctx,
         }
     }
     for(i = 0; i < src_len; i++) {
+        if (i % 256 == 255 && js_poll_steps(ctx, 256 * 16))
+            goto fail;
         val = JS_GetPropertyUint32(ctx, src_obj, i);
         if (JS_IsException(val))
             goto fail;
