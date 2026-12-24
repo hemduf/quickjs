@@ -3862,42 +3862,51 @@ static int starve_interrupt(JSContext *ctx, void *opaque)
 }
 
 // The interrupt can come when an async function hands over its result. With no
-// memory left for the error, the exception is null, and the process once ended.
+// memory left for the error, the exception is null: the process once ended, and
+// then the job must not report a success.
 static void async_return_full_heap(void)
 {
     static const JSMallocFunctions mf = { starve_calloc, starve_malloc, starve_free, starve_realloc, NULL };
-    int before = 0, after = 0;
     // The engine polls once in 10,000 jumps and calls, and a turn of the loop
-    // has two jumps: the length moves the poll through the end of the function.
-    for (int length = 4900; length < 5010; length++) {
-        int interrupts = 0;
+    // has two jumps: the length moves the poll through the end of the function,
+    // for one of the two parities of the calls before.
+    static const char *const before[] = { "", "f();" };
+    int stopped = 0;
+    for (int length = 4900 * 2; length < 5010 * 2; length++) {
+        int interrupts = 0, status, failed = 0;
         JSRuntime *rt = JS_NewRuntime2(&mf, NULL);
         JSContext *ctx = JS_NewContext(rt), *job_ctx;
         JSValue global = JS_GetGlobalObject(ctx);
         JS_SetPropertyStr(ctx, global, "starve", JS_NewCFunction(ctx, starve, "starve", 0));
-        JS_FreeValue(ctx, global);
         JS_SetInterruptHandler(rt, starve_interrupt, &interrupts);
-        char code[128];
-        snprintf(code, sizeof(code), "(async function() { await 0; starve(); for (let i = 0; i < %d; i++); return 1 })(); 0", length);
+        char code[256];
+        snprintf(code, sizeof(code), "var promise = (async function() { const f = () => {}; await 0; starve(); %s"
+                 "for (let i = 0; i < %d; i++); return 1 })(); 0", before[length % 2], length / 2);
         JSValue ret = eval(ctx, code);
         assert(!JS_IsException(ret));
         JS_FreeValue(ctx, ret);
-        while (JS_ExecutePendingJob(rt, &job_ctx));
+        while ((status = JS_ExecutePendingJob(rt, &job_ctx)))
+            failed += status < 0;
         starving = false;
         while (starved_blocks) {
             void *next = *(void **)starved_blocks;
             js_free_rt(rt, starved_blocks);
             starved_blocks = next;
         }
-        ++*(interrupts ? &after : &before);
         JS_FreeValue(ctx, JS_GetException(ctx));
+        // A promise that nobody settles belongs to a job that failed.
+        ret = JS_GetPropertyStr(ctx, global, "promise");
+        assert((JS_PromiseState(ctx, ret) == JS_PROMISE_PENDING) == (failed == 1));
+        assert(!failed || interrupts == 1);
+        stopped += failed;
+        JS_FreeValue(ctx, ret);
+        JS_FreeValue(ctx, global);
         ret = eval(ctx, "6 * 7");
         assert(JS_VALUE_GET_INT(ret) == 42);
         JS_FreeContext(ctx);
         JS_FreeRuntime(rt);
     }
-    // The lengths surround the poll.
-    assert(before && after);
+    assert(stopped);
 }
 
 int main(void)

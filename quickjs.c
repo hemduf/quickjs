@@ -56518,7 +56518,9 @@ static JSValue promise_reaction_job(JSContext *ctx, int argc,
     }
     is_reject = JS_IsException(res);
     if (is_reject) {
-        if (unlikely(JS_IsUncatchableError(ctx->rt->current_exception)))
+        /* without a reject function, nobody else gets the exception */
+        if (unlikely(JS_IsUncatchableError(ctx->rt->current_exception)) ||
+            JS_IsUndefined(argv[1]))
             return JS_EXCEPTION;
         res = JS_GetException(ctx);
     }
