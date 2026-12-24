@@ -1070,7 +1070,7 @@ static int get_class_atom(REParseState *s, REStringList *cr,
     int ret;
 
     // a property such as \p{L} takes about 15 us
-    if (lre_poll_interrupts(s->opaque, 0))
+    if (lre_poll_interrupts(s->opaque, 64))
         return re_parse_error(s, "interrupted");
 
     p = *pp;
@@ -2321,6 +2321,11 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
             {
                 bool need_capture_init, add_zero_advance_check;
                 int len, pos;
+
+                // the atom is scanned and moved, for each level of nesting
+                if (lre_poll_interrupts(s->opaque,
+                                        s->byte_code.size - last_atom_start))
+                    return re_parse_error(s, "interrupted");
                 
                 /* the spec tells that if there is no advance when
                    running the atom after the first quant_min times,
@@ -2455,6 +2460,8 @@ static int re_parse_alternative(REParseState *s, bool is_backward_dir)
                speed is not really critical here) */
             end = s->byte_code.size;
             term_size = end - term_start;
+            if (lre_poll_interrupts(s->opaque, end - start))
+                return re_parse_error(s, "interrupted");
             if (dbuf_claim(&s->byte_code, term_size))
                 return re_parse_out_of_memory(s);
             memmove(s->byte_code.buf + start + term_size,
@@ -2481,6 +2488,8 @@ static int re_parse_disjunction(REParseState *s, bool is_backward_dir)
         s->buf_ptr++;
 
         len = s->byte_code.size - start;
+        if (lre_poll_interrupts(s->opaque, len))
+            return re_parse_error(s, "interrupted");
 
         /* insert a split before the first alternative */
         if (dbuf_insert(&s->byte_code, start, 5)) {
@@ -2902,6 +2911,7 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
                 break;                                  \
             }                                           \
         }                                               \
+        s->interrupt_counter -= (sp - sp1) >> 7;        \
         capture[idx] = (value);                         \
     }
 
@@ -3252,11 +3262,13 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
                 const uint8_t *cptr1, *cptr1_end, *cptr1_start;
                 const uint8_t *pc1;
                 uint32_t c1, c2;
+                uint32_t steps;
                 int i, n;
 
                 n = *pc++;
                 pc1 = pc;
                 pc += n;
+                steps = 0;
 
                 for(i = 0; i < n; i++) {
                     val = pc1[i];
@@ -3270,6 +3282,8 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
                             opcode == REOP_back_reference_i) {
                             cptr1 = cptr1_start;
                             while (cptr1 < cptr1_end) {
+                                if (++steps % 64 == 0 && lre_poll_timeout(s))
+                                    return LRE_RET_TIMEOUT;
                                 if (cptr >= cbuf_end)
                                     goto no_match;
                                 GET_CHAR(c1, cptr1, cptr1_end, cbuf_type);
@@ -3284,6 +3298,8 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
                         } else {
                             cptr1 = cptr1_end;
                             while (cptr1 > cptr1_start) {
+                                if (++steps % 64 == 0 && lre_poll_timeout(s))
+                                    return LRE_RET_TIMEOUT;
                                 if (cptr == s->cbuf)
                                     goto no_match;
                                 GET_PREV_CHAR(c1, cptr1, cptr1_start, cbuf_type);
@@ -3432,6 +3448,9 @@ int lre_exec(uint8_t **capture,
     }
 
     ret = lre_exec_backtrack(s, capture, bc_buf + RE_HEADER_LEN, cptr);
+    // a caller can run a pattern again and again, each time for less than
+    // INTERRUPT_COUNTER_INIT steps
+    lre_charge(s->opaque, (size_t)(INTERRUPT_COUNTER_INIT - s->interrupt_counter) * 8);
 
     if (s->stack_buf != s->static_stack_buf)
         lre_realloc(s->opaque, s->stack_buf, 0);

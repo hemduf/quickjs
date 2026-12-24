@@ -3947,11 +3947,45 @@ static void heavy_calls_poll_interrupts(void)
         "eval('(function(){let ' + v + ';return ()=>[' + v + ']})')",
         "new RegExp('[' + '\\\\p{L}'.repeat(2e5) + ']', 'u')",
         "new RegExp('\\\\k<a>'.repeat(5e4) + '(?<a>b)')",
+        "new RegExp('|'.repeat(5e5))",
+        "new RegExp('(?<=' + 'a'.repeat(5e5) + ')')",
+        "eval('('.repeat(250) + '1' + '+1'.repeat(8e5) + ')'.repeat(250))",
+        // code that drops the error or makes a rejected promise of it
+        "for (;;) new Promise(() => { for (;;); })",
+        "for (;;) (async function*() { for (;;); })().next()",
+        "for (;;) import({toString() { for (;;); }})",
+        "Error.prepareStackTrace = () => { for (;;); };"
+        "for (;;) try { null.x } catch (e) { e.stack }",
+        // one call: loops over a built-in iterator
+        "values().drop(1e15).next()", "values().includes(1)",
+        "new Set().union({size: 1, has() {}, keys: values})",
+        // one call: writes that a typed array ignores
+        "Array.prototype.fill.call(Object.create(new Uint8Array(0),"
+        "    {length: {value: 2 ** 53 - 1}}), 1)",
+        // one call: matches that are short, or that compare long texts
+        "s.replace(/a(?=a{0,8000})/g, '')",
+        "'a'.repeat(1e4).replaceAll(/()a/g, '$1'.repeat(1e6))",
+        "/^(?=(a{50000}))(?:(?!\\1b)a){0,99999}$/iu.exec('a'.repeat(1e5))",
+        // one call: comparisons of long strings
+        "new Array(1e5).fill(s + 'b').includes(s + 'c')",
+        "new Array(1e5).fill(s + 'b').indexOf(s + 'c')",
+        "new Array(1e5).fill(s + 'b').lastIndexOf(s + 'c')",
+        // lookups in a long chain of prototypes
+        "new Uint8Array({__proto__: chain, length: 1e6})",
+        "Object.fromEntries(new Array(1e5).fill(chain))",
+        "for (let i = 0; i < 1e5; i++) chain.x",
+        // operators, without a call or a jump between them
+        "new Function('s', '+s;'.repeat(1e5))('1'.repeat(1e6))",
+        "new Function('o', '({...o});'.repeat(1e5))(wide)",
+        "new Function('o', 'o.x;'.repeat(2e5))(chain)",
     };
     static const char setup[] =
         "const s = 'a'.repeat(1e6), t = 'a'.repeat(5e5) + 'b';"
         "const a = new Array(1e5).fill(1);"
-        "let nested = []; for (let i = 0; i < 40; i++) nested = [nested, nested];";
+        "let nested = []; for (let i = 0; i < 40; i++) nested = [nested, nested];"
+        "const values = () => Array.prototype.values.call({length: 2 ** 53 - 1});"
+        "let chain = {}; for (let i = 0; i < 3e4; i++) chain = Object.create(chain);"
+        "const wide = {}; for (let i = 0; i < 3e4; i++) wide['k' + i] = i;";
     for (size_t i = 0; i < countof(codes); i++) {
         uint64_t deadline;
         char *code;
@@ -3968,6 +4002,7 @@ static void heavy_calls_poll_interrupts(void)
         JS_SetInterruptHandler(rt, interrupt_after_deadline, &deadline);
         ret = eval(ctx, code);
         assert(JS_IsException(ret));
+        JS_SetInterruptHandler(rt, NULL, NULL);
         ret = JS_GetException(ctx);
         assert(JS_IsUncatchableError(ret));
         const char *str = JS_ToCString(ctx, ret);
@@ -3976,7 +4011,6 @@ static void heavy_calls_poll_interrupts(void)
         JS_FreeCString(ctx, str);
         JS_FreeValue(ctx, ret);
         // the context still works
-        JS_SetInterruptHandler(rt, NULL, NULL);
         ret = eval(ctx, "'ab'.repeat(2).indexOf('ba') + [3, 1].sort()[0]");
         assert(JS_VALUE_GET_INT(ret) == 2);
         free(code);

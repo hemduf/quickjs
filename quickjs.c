@@ -388,6 +388,7 @@ struct JSRuntime {
     JSInterruptHandler *interrupt_handler;
     void *interrupt_opaque;
     uint64_t interrupt_time; /* js_interrupt_clock() at the last call of interrupt_handler */
+    bool interrupt_again; /* the last call of interrupt_handler asked to stop */
 
     JSRandomBytesFunc *random_bytes; // NULL: ask the operating system
     void *random_opaque;
@@ -621,7 +622,9 @@ struct JSContext {
        __js_poll_interrupts() */
     int interrupt_counter;
     int interrupt_rest;
-    int c_call_counter; /* C function calls until the clock is read */
+    int clock_steps; /* steps until the clock is read, see js_charge() */
+    int clock_interval; /* steps between two readings, see js_poll_clock() */
+    uint64_t clock_time; /* the last reading */
 
     struct list_head loaded_modules; /* list of JSModuleDef.link */
 
@@ -1586,6 +1589,34 @@ static void js_set_uncatchable_error(JSValueConst val, bool flag);
 static inline bool js_uncatchable_pending(JSContext *ctx)
 {
     return JS_IsUncatchableError(ctx->rt->current_exception);
+}
+
+// The code that has no bound or that can take long counts its steps, and the
+// clock is read after JSContext.clock_interval of them; see js_poll_clock(). A
+// step is about one byte or one element that is looked at. An estimate that is
+// too high only costs a look at the clock: the steps do not count for the
+// JS_INTERRUPT_COUNTER_INIT calls and jumps of js_poll_interrupts().
+#define JS_CALL_STEPS 256 // a call or a jump
+#define JS_CLOCK_STEPS_MIN JS_CALL_STEPS
+#define JS_CLOCK_STEPS_MAX (64 * JS_CALL_STEPS)
+
+static no_inline __exception int js_poll_clock(JSContext *ctx);
+
+// For code that cannot fail: the next js_poll_steps() calls the handler.
+static inline void js_charge(JSContext *ctx, int64_t steps)
+{
+    // do not go further down: the counter must not overflow between two polls
+    if (ctx->clock_steps > 0)
+        ctx->clock_steps -= (int)min_int64(steps, 1 << 30);
+}
+
+static inline __exception int js_poll_steps(JSContext *ctx, int64_t steps)
+{
+    // js_charge() leaves at least -(1 << 30)
+    ctx->clock_steps -= (int)min_int64(steps, 1 << 30);
+    if (unlikely(ctx->clock_steps <= 0))
+        return js_poll_clock(ctx);
+    return 0;
 }
 
 static JSValue js_new_callsite(JSContext *ctx, JSCallSiteData *csd);
@@ -2556,6 +2587,7 @@ void JS_SetInterruptHandler(JSRuntime *rt, JSInterruptHandler *cb, void *opaque)
     rt->interrupt_handler = cb;
     rt->interrupt_opaque = opaque;
     rt->interrupt_time = 0;
+    rt->interrupt_again = false;
 }
 
 void JS_SetCanBlock(JSRuntime *rt, bool can_block)
@@ -5661,6 +5693,7 @@ static JSValue js_linearize_string_rope(JSContext *ctx, JSValueConst rope)
         ret = js_dup(r->left);
         return ret;
     }
+    js_charge(ctx, r->len);
     if (string_buffer_init2(ctx, b, r->len, r->is_wide_char))
         goto fail;
     if (string_buffer_concat_value(b, rope))
@@ -8953,12 +8986,11 @@ static void JS_ThrowInterrupted(JSContext *ctx)
 // The interrupt handler is called once in JS_INTERRUPT_COUNTER_INIT counts,
 // about one count per call or jump. One call can take milliseconds, such as
 // 'a'.repeat(1e6), so the handler is also called when the last call of it is
-// JS_INTERRUPT_INTERVAL_NS ago. The clock is read once in
-// JS_INTERRUPT_SLICE counts and once in JS_C_CALLS_PER_CLOCK calls of C
-// functions, so that a loop pays little for it.
-#define JS_INTERRUPT_SLICE 64
-#define JS_C_CALLS_PER_CLOCK 8
+// JS_INTERRUPT_INTERVAL_NS ago. A reading of the clock takes as long as a short
+// call: the number of steps between two readings follows their cost, so that
+// about JS_CLOCK_INTERVAL_NS pass. It is between 1 and 64 calls or jumps.
 #define JS_INTERRUPT_INTERVAL_NS (1000 * 1000)
+#define JS_CLOCK_INTERVAL_NS (10 * 1000)
 
 static inline uint64_t js_interrupt_clock(void)
 {
@@ -8970,12 +9002,32 @@ static inline uint64_t js_interrupt_clock(void)
 #endif
 }
 
-static no_inline __exception int js_call_interrupt_handler(JSContext *ctx,
-                                                           uint64_t now)
+static no_inline bool js_interrupt_requested(JSContext *ctx, uint64_t now)
 {
     JSRuntime *rt = ctx->rt;
+    bool again = rt->interrupt_again;
+
     rt->interrupt_time = now;
-    if (rt->interrupt_handler(ctx, rt->interrupt_opaque)) {
+    rt->interrupt_again = rt->interrupt_handler(ctx, rt->interrupt_opaque) != 0;
+    if (!rt->interrupt_again)
+        return false;
+    // Some code drops the error or makes a rejected promise of it, such as
+    // new Promise(() => { for(;;); }), and a loop of such code must end too.
+    // The first time, a slice of steps is left to hand the error over, for
+    // instance to the promise of an async function. After that the handler is
+    // called at each poll, so that the next one is outside of the code that
+    // drops the error.
+    ctx->interrupt_counter = again ? 0 : JS_CLOCK_STEPS_MAX / JS_CALL_STEPS;
+    ctx->interrupt_rest = 0;
+    ctx->clock_steps = again ? 0 : JS_CLOCK_STEPS_MAX;
+    if (again)
+        rt->interrupt_time = now - JS_INTERRUPT_INTERVAL_NS;
+    return true;
+}
+
+static __exception int js_call_interrupt_handler(JSContext *ctx, uint64_t now)
+{
+    if (js_interrupt_requested(ctx, now)) {
         JS_ThrowInterrupted(ctx);
         return -1;
     }
@@ -8985,12 +9037,21 @@ static no_inline __exception int js_call_interrupt_handler(JSContext *ctx,
 static no_inline __exception int js_poll_clock(JSContext *ctx)
 {
     JSRuntime *rt = ctx->rt;
-    uint64_t now;
+    uint64_t now, elapsed;
 
-    ctx->c_call_counter = JS_C_CALLS_PER_CLOCK;
-    if (!rt->interrupt_handler)
+    if (!rt->interrupt_handler) {
+        ctx->clock_interval = JS_CLOCK_STEPS_MAX;
+        ctx->clock_steps = ctx->clock_interval;
         return 0;
+    }
     now = js_interrupt_clock();
+    elapsed = now - ctx->clock_time;
+    ctx->clock_time = now;
+    if (elapsed < JS_CLOCK_INTERVAL_NS)
+        ctx->clock_interval = min_int(ctx->clock_interval * 2, JS_CLOCK_STEPS_MAX);
+    else if (elapsed > JS_CLOCK_INTERVAL_NS * 4)
+        ctx->clock_interval = JS_CLOCK_STEPS_MIN;
+    ctx->clock_steps = ctx->clock_interval;
     // the first reading after JS_SetInterruptHandler() starts the interval
     if (rt->interrupt_time == 0)
         rt->interrupt_time = now;
@@ -9001,20 +9062,24 @@ static no_inline __exception int js_poll_clock(JSContext *ctx)
 
 static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
 {
-    bool due;
+    JSRuntime *rt = ctx->rt;
+    int ret = 0;
 
-    // the counter is below zero after a js_charge() of more than its slice
     ctx->interrupt_rest += ctx->interrupt_counter;
-    due = ctx->interrupt_rest <= 0;
-    if (due)
+    if (ctx->interrupt_rest <= 0) {
         ctx->interrupt_rest = JS_INTERRUPT_COUNTER_INIT;
-    ctx->interrupt_counter = min_int(JS_INTERRUPT_SLICE, ctx->interrupt_rest);
-    ctx->interrupt_rest -= ctx->interrupt_counter;
-    if (!due)
-        return js_poll_clock(ctx);
-    if (!ctx->rt->interrupt_handler)
-        return 0;
-    return js_call_interrupt_handler(ctx, js_interrupt_clock());
+        ctx->interrupt_counter = 0;
+        if (rt->interrupt_handler)
+            ret = js_call_interrupt_handler(ctx, js_interrupt_clock());
+    } else {
+        ret = js_poll_clock(ctx);
+    }
+    if (!ret) {
+        ctx->interrupt_counter = min_int(max_int(ctx->clock_interval / JS_CALL_STEPS, 1),
+                                         ctx->interrupt_rest);
+        ctx->interrupt_rest -= ctx->interrupt_counter;
+    }
+    return ret;
 }
 
 static inline __exception int js_poll_interrupts(JSContext *ctx)
@@ -9033,47 +9098,13 @@ static no_inline void js_throw_missing_exception(JSContext *ctx)
         JS_ThrowInternalError(ctx, "exception without a value");
 }
 
-// Charge the steps of a loop of the engine to the interrupt counter,
-// JS_OPS_PER_POLL steps per count. Does not call the interrupt handler: that
-// is for the next js_poll_charged() or js_poll_interrupts().
-#define JS_OPS_PER_POLL 64
-
-static inline void js_charge(JSContext *ctx, int64_t ops)
-{
-    // the lower bound keeps the counter from overflowing between two polls
-    if (ops >= JS_OPS_PER_POLL &&
-        ctx->interrupt_counter > -JS_INTERRUPT_COUNTER_INIT) {
-        ctx->interrupt_counter -= (int)min_int64(ops / JS_OPS_PER_POLL,
-                                                 JS_INTERRUPT_COUNTER_INIT);
-    }
-}
-
-static inline __exception int js_poll_charged(JSContext *ctx)
-{
-    if (unlikely(ctx->interrupt_counter <= 0))
-        return __js_poll_interrupts(ctx);
-    return 0;
-}
-
-// A BigInt operation can do up to O(n^2) limb operations. Charge them
-// to the interrupt counter, JS_BIGINT_OPS_PER_POLL limb operations per
-// poll, so that the interrupt handler is called as often as for other
-// code. Long loops charge every JS_BIGINT_POLL_CHUNK limb operations.
-#define JS_BIGINT_OPS_PER_POLL JS_OPS_PER_POLL
+// A BigInt operation can do up to O(n^2) limb operations. Long loops charge
+// them every JS_BIGINT_POLL_CHUNK limb operations.
 #define JS_BIGINT_POLL_CHUNK 4096
-
-static no_inline __exception int js_bigint_charge_slow(JSContext *ctx,
-                                                       int64_t ops)
-{
-    js_charge(ctx, ops);
-    return js_poll_charged(ctx);
-}
 
 static inline __exception int js_bigint_charge(JSContext *ctx, int64_t ops)
 {
-    if (unlikely(ops >= JS_BIGINT_OPS_PER_POLL))
-        return js_bigint_charge_slow(ctx, ops);
-    return 0;
+    return js_poll_steps(ctx, ops);
 }
 
 // Add 'ops' to '*pending' and charge it once it reaches
@@ -9083,8 +9114,8 @@ static inline __exception int js_bigint_meter(JSContext *ctx, int64_t *pending,
 {
     int64_t n = *pending + ops;
     if (unlikely(n >= JS_BIGINT_POLL_CHUNK)) {
-        *pending = n % JS_BIGINT_OPS_PER_POLL;
-        return js_bigint_charge_slow(ctx, n);
+        *pending = 0;
+        return js_poll_steps(ctx, n);
     }
     *pending = n;
     return 0;
@@ -9141,6 +9172,9 @@ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
         }
     }
     if (proto) {
+        uint32_t steps = 0;
+        if (js_poll_steps(ctx, 0))
+            return -1;
         /* check if there is a cycle */
         p1 = proto;
         do {
@@ -9154,7 +9188,9 @@ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
             }
             /* Note: for Proxy objects, proto is NULL */
             p1 = p1->shape->proto;
+            steps++;
         } while (p1 != NULL);
+        js_charge(ctx, steps);
         js_dup(proto_val);
     }
 
@@ -9530,10 +9566,15 @@ static int JS_AutoInitProperty(JSContext *ctx, JSObject *p, JSAtom prop,
     return 0;
 }
 
+// A script can make a chain of 100,000 prototypes: the lookups charge each
+// JS_LONG_CHAIN objects.
+#define JS_LONG_CHAIN 64
+
 static JSValue JS_GetPropertyInternal(JSContext *ctx, JSValueConst obj,
                                       JSAtom prop, JSValueConst this_obj,
                                       bool throw_ref_error)
 {
+    uint32_t depth = 0;
     JSObject *p;
     JSProperty *pr;
     JSShapeProperty *prs;
@@ -9678,6 +9719,9 @@ static JSValue JS_GetPropertyInternal(JSContext *ctx, JSValueConst obj,
         p = p->shape->proto;
         if (!p)
             break;
+        if (unlikely(++depth % JS_LONG_CHAIN == 0) &&
+            js_poll_steps(ctx, JS_LONG_CHAIN * 4))
+            return JS_EXCEPTION;
     }
     if (unlikely(throw_ref_error)) {
         return JS_ThrowReferenceErrorNotDefined(ctx, prop);
@@ -9963,6 +10007,8 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
     exotic_count = 0;
     tab_exotic = NULL;
     sh = p->shape;
+    if (js_poll_steps(ctx, (int64_t)sh->prop_count * 4))
+        return -1;
     for(i = 0, prs = get_shape_prop(sh); i < sh->prop_count; i++, prs++) {
         atom = prs->atom;
         if (atom != JS_ATOM_NULL) {
@@ -10312,6 +10358,7 @@ int JS_PreventExtensions(JSContext *ctx, JSValueConst obj)
 /* return -1 if exception otherwise true or false */
 int JS_HasProperty(JSContext *ctx, JSValueConst obj, JSAtom prop)
 {
+    uint32_t depth = 0;
     JSObject *p;
     int ret;
     JSValue obj1;
@@ -10347,6 +10394,9 @@ int JS_HasProperty(JSContext *ctx, JSValueConst obj, JSAtom prop)
         p = p->shape->proto;
         if (!p)
             break;
+        if (unlikely(++depth % JS_LONG_CHAIN == 0) &&
+            js_poll_steps(ctx, JS_LONG_CHAIN * 4))
+            return -1;
     }
     return false;
 }
@@ -10374,12 +10424,15 @@ static JSAtom JS_ValueToAtomInternal(JSContext *ctx, JSValueConst val,
         atom = JS_DupAtom(ctx, js_get_atom_index(ctx->rt, p));
     } else {
         JSValue str;
+        if (js_poll_steps(ctx, 0))
+            return JS_ATOM_NULL;
         str = JS_ToPropertyKeyInternal(ctx, val, flags);
         if (JS_IsException(str))
             return JS_ATOM_NULL;
         if (JS_VALUE_GET_TAG(str) == JS_TAG_SYMBOL) {
             atom = js_symbol_to_atom(ctx, str);
         } else {
+            js_charge(ctx, JS_VALUE_GET_STRING(str)->len);
             atom = JS_NewAtomStr(ctx, JS_VALUE_GET_STRING(str));
         }
     }
@@ -10983,6 +11036,7 @@ static void js_free_desc(JSContext *ctx, JSPropertyDescriptor *desc)
 static int JS_SetPropertyInternal2(JSContext *ctx, JSValueConst obj, JSAtom prop,
                                    JSValue val, JSValueConst this_obj, int flags)
 {
+    uint32_t depth = 0;
     JSObject *p, *p1;
     JSShapeProperty *prs;
     JSProperty *pr;
@@ -11154,6 +11208,9 @@ retry:
     prototype_lookup:
         if (!p1)
             break;
+        if (unlikely(++depth % JS_LONG_CHAIN == 0) &&
+            js_poll_steps(ctx, JS_LONG_CHAIN * 4))
+            goto fail;
 
     retry2:
         prs = find_own_property(&pr, p1, prop);
@@ -14493,6 +14550,10 @@ static JSValue JS_ToNumberHintFree(JSContext *ctx, JSValue val,
             const char *p;
             size_t len;
 
+            if (js_poll_steps(ctx, (int64_t)string_rope_get_len(val) * 2)) {
+                JS_FreeValue(ctx, val);
+                return JS_EXCEPTION;
+            }
             str = JS_ToCStringLen(ctx, &len, val);
             JS_FreeValue(ctx, val);
             if (!str)
@@ -16457,6 +16518,8 @@ static no_inline int js_relational_slow(JSContext *ctx, JSValue *sp,
     int res;
     uint32_t tag1, tag2;
 
+    if (js_poll_steps(ctx, 0))
+        return -1;
     op1 = sp[-2];
     op2 = sp[-1];
     tag1 = JS_VALUE_GET_NORM_TAG(op1);
@@ -16476,6 +16539,8 @@ static no_inline int js_relational_slow(JSContext *ctx, JSValue *sp,
     tag2 = JS_VALUE_GET_NORM_TAG(op2);
 
     if (tag_is_string(tag1) && tag_is_string(tag2)) {
+        js_charge(ctx, min_uint32(string_rope_get_len(op1),
+                                  string_rope_get_len(op2)));
         if (tag1 == JS_TAG_STRING && tag2 == JS_TAG_STRING) {
             res = js_string_compare(JS_VALUE_GET_STRING(op1),
                                     JS_VALUE_GET_STRING(op2));
@@ -16607,6 +16672,8 @@ static no_inline __exception int js_eq_slow(JSContext *ctx, JSValue *sp,
     int res;
     uint32_t tag1, tag2;
 
+    if (js_poll_steps(ctx, 0))
+        return -1;
     op1 = sp[-2];
     op2 = sp[-1];
  redo:
@@ -16797,9 +16864,13 @@ static bool js_strict_eq2(JSContext *ctx, JSValueConst op1, JSValueConst op2,
             if (!tag_is_string(tag2)) {
                 res = false;
             } else if (tag1 == JS_TAG_STRING && tag2 == JS_TAG_STRING) {
-                res = js_string_eq(JS_VALUE_GET_STRING(op1),
-                                   JS_VALUE_GET_STRING(op2));
+                JSString *p1 = JS_VALUE_GET_STRING(op1);
+                if (p1->len == JS_VALUE_GET_STRING(op2)->len)
+                    js_charge(ctx, p1->len);
+                res = js_string_eq(p1, JS_VALUE_GET_STRING(op2));
             } else {
+                if (string_rope_get_len(op1) == string_rope_get_len(op2))
+                    js_charge(ctx, string_rope_get_len(op1));
                 res = (js_string_rope_compare(op1, op2, true) == 0);
             }
         }
@@ -16910,6 +16981,8 @@ static no_inline int js_strict_eq_slow(JSContext *ctx, JSValue *sp,
                                        bool is_neq)
 {
     bool res;
+    if (js_poll_steps(ctx, 0))
+        return -1;
     res = js_strict_eq(ctx, sp[-2], sp[-1]);
     JS_FreeValue(ctx, sp[-2]);
     JS_FreeValue(ctx, sp[-1]);
@@ -17351,6 +17424,7 @@ static JSValue build_for_in_iterator(JSContext *ctx, JSValue obj)
         if (JS_GetOwnPropertyNamesInternal(ctx, &tab_atom, &tab_atom_count, p,
                                    JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY))
             goto fail;
+        js_charge(ctx, (int64_t)tab_atom_count * 64);
         for(i = 0; i < tab_atom_count; i++) {
             JS_SetPropertyInternal(ctx, enum_obj, tab_atom[i].atom, JS_NULL, 0);
         }
@@ -17369,6 +17443,7 @@ static JSValue build_for_in_iterator(JSContext *ctx, JSValue obj)
             JS_FreeValue(ctx, obj1);
             goto fail;
         }
+        js_charge(ctx, (int64_t)tab_atom_count * 64);
         for(i = 0; i < tab_atom_count; i++) {
             JS_DefinePropertyValue(ctx, enum_obj, tab_atom[i].atom, JS_NULL,
                                    (tab_atom[i].is_enumerable ?
@@ -17528,6 +17603,8 @@ static JSValue JS_IteratorNext2(JSContext *ctx, JSValueConst enum_obj,
             JSCFunctionType func;
             JSValueConst args[1];
 
+            if (js_poll_steps(ctx, 64))
+                goto fail;
             if (js_check_stack_overflow(ctx->rt, 0)) {
                 JS_ThrowStackOverflow(ctx);
                 goto fail;
@@ -17894,6 +17971,8 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
         if (len != count32)
             goto general_case;
         /* Handle fast arrays explicitly */
+        if (js_poll_steps(ctx, (int64_t)count32 * 8))
+            goto exception;
         for (i = 0; i < count32; i++) {
             if (JS_DefinePropertyValueUint32(ctx, sp[-3], pos++,
                                              js_dup(arrp[i]), JS_PROP_C_W_E) < 0)
@@ -17964,6 +18043,8 @@ static __exception int JS_CopyDataProperties(JSContext *ctx,
         return -1;
 
     for (i = 0; i < tab_atom_count; i++) {
+        if (js_poll_steps(ctx, 64))
+            goto exception;
         if (pexcl) {
             ret = JS_GetOwnPropertyInternal(ctx, NULL, pexcl, tab_atom[i].atom);
             if (ret) {
@@ -18390,9 +18471,6 @@ static JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
     int arg_count, i;
     JSCFunctionEnum cproto;
 
-    // see js_poll_clock()
-    if (unlikely(--ctx->c_call_counter <= 0) && js_poll_clock(ctx))
-        return JS_EXCEPTION;
     p = JS_VALUE_GET_OBJ(func_obj);
     cproto = p->u.cfunc.cproto;
     arg_count = p->u.cfunc.length;
@@ -20089,6 +20167,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 JSAtom atom;
                 JSObject *p;
                 JSProperty *pr;
+                uint32_t depth = 0;
                 JSShapeProperty *prs;
 
                 atom = get_u32(pc);
@@ -20118,6 +20197,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                             val = JS_UNDEFINED;
                             break;
                         }
+                        if (unlikely(++depth == JS_LONG_CHAIN))
+                            goto get_field_slow_path;
                     }
                 } else {
                 get_field_slow_path:
@@ -20137,6 +20218,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 JSAtom atom;
                 JSObject *p;
                 JSProperty *pr;
+                uint32_t depth = 0;
                 JSShapeProperty *prs;
 
                 atom = get_u32(pc);
@@ -20166,6 +20248,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                             val = JS_UNDEFINED;
                             break;
                         }
+                        if (unlikely(++depth == JS_LONG_CHAIN))
+                            goto get_field2_slow_path;
                     }
                 } else {
                 get_field2_slow_path:
@@ -23674,7 +23758,7 @@ static __exception int next_token(JSParseState *s)
     }
 
     // the searches of the parser charge their steps, see js_charge()
-    if (js_poll_charged(s->ctx))
+    if (js_poll_steps(s->ctx, 0))
         return -1;
 
     free_token(s, &s->token);
@@ -25798,6 +25882,8 @@ static int js_parse_skip_parens_token(JSParseState *s, int *pbits, bool no_line_
         } else {
             last_tok = s->token.val;
         }
+        // this scan is done again for each level of parentheses
+        js_charge(s->ctx, 8);
         if (next_token(s)) {
             /* XXX: should clear the exception generated by next_token() */
             break;
@@ -31086,6 +31172,7 @@ static JSExportEntry *find_export_entry(JSContext *ctx, const JSModuleDef *m,
 {
     JSExportEntry *me;
     int i;
+    js_charge(ctx, m->export_entries_count);
     for(i = 0; i < m->export_entries_count; i++) {
         me = &m->export_entries[i];
         if (me->export_name == export_name)
@@ -36005,7 +36092,7 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
         int flags;
 
         js_charge(ctx, s->closure_var_count);
-        if (js_poll_charged(ctx))
+        if (js_poll_steps(ctx, 0))
             goto fail;
         /* check if global variable (XXX: simplify) */
         for(idx = 0; idx < s->closure_var_count; idx++) {
@@ -36043,7 +36130,7 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
     line_num = 0; /* avoid warning */
     col_num = 0;
     for (pos = 0; pos < bc_len; pos = pos_next) {
-        if (js_poll_charged(ctx))
+        if (js_poll_steps(ctx, 0))
             goto fail;
         op = bc_buf[pos];
         len = opcode_info[op].size;
@@ -38253,7 +38340,7 @@ static int js_parse_function_check_names(JSParseState *s, JSFunctionDef *fd,
             name = fd->args[idx].var_name;
             if (name != JS_ATOM_NULL) {
                 js_charge(s->ctx, (int64_t)idx + fd->var_count);
-                if (js_poll_charged(s->ctx))
+                if (js_poll_steps(s->ctx, 0))
                     return -1;
                 for (i = 0; i < idx; i++) {
                     if (fd->args[i].var_name == name)
@@ -44744,6 +44831,8 @@ static JSValue js_array_fill(JSContext *ctx, JSValueConst this_val,
 
     /* XXX: should special case fast arrays */
     while (start < end) {
+        if (js_poll_steps(ctx, 16))
+            goto exception;
         if (JS_SetPropertyInt64(ctx, obj, start, js_dup(argv[0])) < 0)
             goto exception;
         start++;
@@ -44777,6 +44866,8 @@ static JSValue js_array_includes(JSContext *ctx, JSValueConst this_val,
         }
         if (js_get_fast_array(ctx, obj, &arrp, &count)) {
             for (; n < count; n++) {
+                if (js_poll_steps(ctx, 1))
+                    goto exception;
                 if (js_strict_eq2(ctx, argv[0], arrp[n],
                                   JS_EQ_SAME_VALUE_ZERO)) {
                     goto done;
@@ -44826,6 +44917,8 @@ static JSValue js_array_indexOf(JSContext *ctx, JSValueConst this_val,
         }
         if (js_get_fast_array(ctx, obj, &arrp, &count)) {
             for (; n < count; n++) {
+                if (js_poll_steps(ctx, 1))
+                    goto exception;
                 if (js_strict_eq2(ctx, argv[0], arrp[n], JS_EQ_STRICT)) {
                     goto done;
                 }
@@ -44877,6 +44970,8 @@ static JSValue js_array_lastIndexOf(JSContext *ctx, JSValueConst this_val,
         }
         if (js_get_fast_array(ctx, obj, &arrp, &count) && count == len) {
             for (; n >= 0; n--) {
+                if (js_poll_steps(ctx, 1))
+                    goto exception;
                 if (js_strict_eq2(ctx, argv[0], arrp[n],
                                   JS_EQ_STRICT)) {
                     goto done;
@@ -48621,6 +48716,8 @@ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val
         j = string_indexof_char(rp, '$', i);
         if (j < 0 || j + 1 >= len)
             break;
+        if (js_poll_steps(ctx, 64))
+            goto exception;
         string_buffer_concat(b, rp, i, j);
         j0 = j++;
         c = string_get(rp, j++);
@@ -50639,16 +50736,18 @@ bool lre_check_stack_overflow(void *opaque, size_t alloca_size)
 int lre_check_timeout(void *opaque)
 {
     JSContext *ctx = opaque;
-    JSRuntime *rt = ctx->rt;
-    return (rt->interrupt_handler &&
-            rt->interrupt_handler(ctx, rt->interrupt_opaque));
+    return ctx->rt->interrupt_handler &&
+        js_interrupt_requested(ctx, js_interrupt_clock());
 }
 
 int lre_poll_interrupts(void *opaque, size_t steps)
 {
-    JSContext *ctx = opaque;
-    js_charge(ctx, steps);
-    return js_poll_interrupts(ctx);
+    return js_poll_steps(opaque, steps);
+}
+
+void lre_charge(void *opaque, size_t steps)
+{
+    js_charge(opaque, steps);
 }
 
 void *lre_realloc(void *opaque, void *ptr, size_t size)
@@ -50781,6 +50880,8 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
     if (last_index > str->len) {
         rc = 2;
     } else {
+        if (js_poll_steps(ctx, 0))
+            goto fail;
         rc = lre_exec(capture, re_bytecode,
                       str_buf, last_index, str->len,
                       shift, ctx);
@@ -51001,6 +51102,8 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
         if (last_index > str->len)
             break;
 
+        if (js_poll_steps(ctx, 64))
+            goto fail;
         ret = lre_exec(capture, re_bytecode,
                        str_buf, last_index, str->len, shift, ctx);
         if (ret != 1) {
@@ -51504,6 +51607,8 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
     nextSourcePosition = 0;
     for(j = 0; j < results->len; j++) {
         JSValue result;
+        if (js_poll_steps(ctx, 64))
+            goto exception;
         result = results->arr[j];
         if (js_get_length32(ctx, &nCaptures, result) < 0)
             goto exception;
@@ -53118,6 +53223,8 @@ static JSProxyData *get_proxy_method(JSContext *ctx, JSValue *pmethod,
     JSProxyData *s = JS_GetOpaque(obj, JS_CLASS_PROXY);
     JSValue method;
 
+    if (js_poll_steps(ctx, 64))
+        return NULL;
     /* safer to test recursion in all proxy methods */
     if (js_check_stack_overflow(ctx->rt, 0)) {
         JS_ThrowStackOverflow(ctx);
@@ -53822,7 +53929,7 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
      * properties an a temporary object to use the hash) */
     for(i = 1; i < len; i++) {
         js_charge(ctx, i);
-        if (js_poll_charged(ctx))
+        if (js_poll_steps(ctx, 0))
             goto fail;
         if (find_prop_key(tab, i, tab[i].atom) >= 0) {
             JS_ThrowTypeError(ctx, "proxy: duplicate property");
@@ -53856,7 +53963,7 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
             if (res) {  /* safety, property should be found */
                 if (!(desc_flags & JS_PROP_CONFIGURABLE) || !is_extensible) {
                     js_charge(ctx, len);
-                    if (js_poll_charged(ctx))
+                    if (js_poll_steps(ctx, 0))
                         goto fail;
                     idx = find_prop_key(tab, len, tab2[i].atom);
                     if (idx < 0) {

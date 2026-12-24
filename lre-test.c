@@ -22,6 +22,10 @@ int lre_poll_interrupts(void *opaque, size_t steps)
     return 0;
 }
 
+void lre_charge(void *opaque, size_t steps)
+{
+}
+
 int lre_check_timeout(void *opaque)
 {
     return 0;

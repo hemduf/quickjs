@@ -69,10 +69,12 @@ int lre_parse_escape(const uint8_t **pp, int allow_utf16);
 bool lre_check_stack_overflow(void *opaque, size_t alloca_size);
 /* must be provided by the user, return non zero if time out */
 int lre_check_timeout(void *opaque);
-/* must be provided by the user, called for each atom of a pattern that is
-   compiled, with the steps that the next search of a group name takes; return
-   non zero to stop: lre_compile() then fails */
+/* must be provided by the user, called while a pattern is compiled with the
+   steps of the next operation, about one per byte that it looks at; return non
+   zero to stop: lre_compile() then fails */
 int lre_poll_interrupts(void *opaque, size_t steps);
+/* must be provided by the user, called with the steps of a match when it ends */
+void lre_charge(void *opaque, size_t steps);
 void *lre_realloc(void *opaque, void *ptr, size_t size);
 // must be provided by the user: the key of the hash table of the strings
 // in a character class, e.g. /[\q{abc|def}]/v, as four numbers. A pattern
