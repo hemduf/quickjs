@@ -452,6 +452,107 @@ static int interrupt_while_set(JSContext *ctx, void *opaque)
     return *(bool *)opaque;
 }
 
+static JSModuleDef *finished_loader(JSContext *ctx, const char *name,
+                                    void *opaque)
+{
+    static const char *const modules[][2] = {
+        {"dep", "await 0; export let v = 1;"},
+        {"slow", "await gate; export let v = 1;"},
+        // these have no await of their own
+        {"mid", "import {v} from 'dep'; export let w = v + 1;"},
+        {"user", "import {w} from 'mid'; export let v = w + 1;"},
+        {"bad", "import 'dep'; throw 'boom';"},
+        {"baduser", "import 'bad'; export let v = 1;"},
+        {"cyc1", "import {g} from 'cyc2'; import {v} from 'dep';"
+                 "export function f() { return v + g() }"},
+        {"cyc2", "import 'cyc1'; export function g() { return 2 }"},
+        {"cycuser", "import {g} from 'cyc2'; export let v = g();"},
+        // ring2 ends before ring1, the root of their cycle, which waits for slow
+        {"ring1", "import 'ring2'; import {v} from 'slow'; export let w = v;"},
+        {"ring2", "import 'ring1'; import {v} from 'dep'; export let w = v + 1;"},
+        {"ringuser", "import {w} from 'ring2'; export let v = w;"},
+        {"two", "import 'dep'; import {v} from 'slow'; export let w = v;"},
+        {"twouser", "import {w} from 'two'; export let v = w;"},
+    };
+    for (size_t i = 0; i < countof(modules); i++) {
+        if (strcmp(name, modules[i][0]))
+            continue;
+        const char *code = modules[i][1];
+        JSValue ret = JS_Eval(ctx, code, strlen(code), name,
+                              JS_EVAL_TYPE_MODULE|JS_EVAL_FLAG_COMPILE_ONLY);
+        assert(!JS_IsException(ret));
+        JSModuleDef *m = JS_VALUE_GET_PTR(ret);
+        JS_FreeValue(ctx, ret);
+        return m;
+    }
+    return NULL;
+}
+
+// A module without an await of its own runs when its last asynchronous
+// dependency ends. It is then finished: a module that imports it afterwards
+// must not wait for it, it used to wait forever.
+static void module_finished_ancestor(void)
+{
+    static const struct {
+        const char *steps[4], *log;
+    } cases[] = {
+        {{"load('mid')", "load('user')"}, "mid:ok,user:ok"},
+        // it was imported by another module only
+        {{"load('user')", "load('mid')"}, "user:ok,mid:ok"},
+        // the end of a cycle, and its two modules again
+        {{"load('cyc1')", "load('cycuser')", "load('cyc2')", "load('cyc1')"},
+         "cyc1:ok,cycuser:ok,cyc2:ok,cyc1:ok"},
+        // a module of a cycle is finished when the whole cycle is
+        {{"load('ring1')", "log.push('open'); open()", "load('ringuser')",
+          "load('ring2')"}, "open,ring1:ok,ringuser:ok,ring2:ok"},
+        {{"load('ring1')", "load('ringuser')", "log.push('open'); open()",
+          "load('ring2')"}, "open,ring1:ok,ringuser:ok,ring2:ok"},
+        // one that throws gives its error each time
+        {{"load('bad')", "load('baduser')", "load('bad')"},
+         "bad:boom,baduser:boom,bad:boom"},
+        // one that still waits for another dependency is not finished
+        {{"load('two')", "load('twouser')", "log.push('open'); open()",
+          "load('twouser')"},
+         "open,two:ok,twouser:ok,twouser:ok"},
+    };
+    static const char setup[] =
+        "globalThis.log = [];"
+        "globalThis.gate = new Promise(r => { globalThis.open = r });"
+        "globalThis.load = name => { import(name).then("
+        "    () => log.push(name + ':ok'), e => log.push(name + ':' + e)) }";
+
+    for (size_t i = 0; i < countof(cases); i++) {
+        JSRuntime *rt = new_runtime();
+        JS_SetModuleLoaderFunc(rt, NULL, finished_loader, NULL);
+        JSContext *ctx = JS_NewContext(rt);
+        JSValue ret = eval(ctx, setup);
+        assert(!JS_IsException(ret));
+        JS_FreeValue(ctx, ret);
+        for (size_t j = 0; j < countof(cases[i].steps); j++) {
+            if (!cases[i].steps[j])
+                break;
+            ret = eval(ctx, cases[i].steps[j]);
+            assert(!JS_IsException(ret));
+            JS_FreeValue(ctx, ret);
+            JSContext *job_ctx;
+            int status;
+            while ((status = JS_ExecutePendingJob(rt, &job_ctx)) > 0)
+                ;
+            assert(status == 0);
+        }
+        ret = eval(ctx, "log.join()");
+        const char *log = JS_ToCString(ctx, ret);
+        assert(log);
+        if (strcmp(log, cases[i].log))
+            fprintf(stderr, "case %zu: %s\n", i, log);
+        assert(!strcmp(log, cases[i].log));
+        JS_FreeCString(ctx, log);
+        JS_FreeValue(ctx, ret);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+}
+
 // A module whose linking was interrupted can be linked again. The references
 // of the first attempt must be released: JS_FreeRuntime() checks that.
 static void module_link_interrupted(void)
@@ -4061,6 +4162,7 @@ int main(void)
     module_serde();
     module_pending_await();
     module_value_ownership();
+    module_finished_ancestor();
     module_link_interrupted();
     module_link_full_heap();
     module_link_deep();
